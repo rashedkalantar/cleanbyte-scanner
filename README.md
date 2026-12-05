@@ -90,6 +90,8 @@ logged.
 
 Use a region close to you (for EU companies, `europe-west3`, Frankfurt). Commands are for Cloud Shell.
 
+Get the code first: `git clone https://github.com/rashedkalantar/cleanbyte-scanner && cd cleanbyte-scanner`.
+
 1. **Turn on the APIs**:
    `gcloud services enable drive.googleapis.com admin.googleapis.com iamcredentials.googleapis.com run.googleapis.com cloudscheduler.googleapis.com secretmanager.googleapis.com cloudbuild.googleapis.com storage.googleapis.com artifactregistry.googleapis.com`
 2. **Service account, keyless (recommended)**: `gcloud iam service-accounts create cleanbyte-scanner`, then let it sign
