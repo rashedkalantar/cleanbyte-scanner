@@ -1,0 +1,7 @@
+node_modules/
+test/
+testkit/
+state/
+.env
+*.key
+*.pem

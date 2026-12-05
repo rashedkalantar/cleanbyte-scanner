@@ -1,0 +1,9 @@
+node_modules
+test
+testkit
+scripts
+*.md
+.env
+*.key
+*.pem
+state

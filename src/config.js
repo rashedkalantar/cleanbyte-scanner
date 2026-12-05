@@ -1,0 +1,70 @@
+// Setup values, from environment variables. A value may also point to Google Secret Manager: "sm://projects/<p>/secrets/<s>/versions/latest"
+// (or mount the secret as an environment variable in Cloud Run). Secret values are never logged or printed.
+"use strict";
+const C = require("../shared/cbcrypto.js");
+const { configError } = require("./errors");
+
+const REQUIRED = ["CB_COMPANY_ID", "CB_SCANNER_TOKEN", "CB_SCANNER_SIGNING_KEY", "CB_SCANNER_SEAL_KEY", "CB_SUPABASE_URL",
+  "CB_PUBLISHABLE_KEY", "CB_ADMIN_EMAIL", "CB_ADMIN_SIGN_FPR"];
+// The two private keys may instead come as one "scanner keys" bundle (CB_SCANNER_KEYS), the JSON the CleanByte dashboard
+// shows once when an Admin creates the scanner: {"v":1,"kind":"cleanbyte-scanner-keys","signingKey":"<b64>","sealKey":"<b64>"}.
+const KEYS = ["CB_SCANNER_SIGNING_KEY", "CB_SCANNER_SEAL_KEY"];
+// Optional: CB_GOOGLE_SA_KEY (a service account key; only when keyless delegation is not possible),
+// CB_SERVICE_ACCOUNT (the job's service account email; found automatically on Cloud Run), CB_ROOT_FOLDER.
+
+async function resolve(value, secrets) {
+  if (typeof value !== "string" || value.indexOf("sm://") !== 0) return value;
+  if (!secrets) { const { SecretManagerServiceClient } = require("@google-cloud/secret-manager"); secrets = new SecretManagerServiceClient(); }
+  const [v] = await secrets.accessSecretVersion({ name: value.slice(5) });
+  return v.payload.data.toString("utf8").trim();
+}
+
+async function loadConfig(env, opts) {
+  opts = opts || {};
+  const bundled = !!env.CB_SCANNER_KEYS;
+  const need = bundled ? REQUIRED.filter((k) => KEYS.indexOf(k) < 0) : REQUIRED;
+  const missing = need.filter((k) => !env[k]);
+  if (!env.CB_STATE_BUCKET && !env.CB_STATE_DIR) missing.push("CB_STATE_BUCKET");
+  if (missing.length) throw configError("Missing setup values: " + missing.join(", ") + ".");
+  const v = {};
+  for (const k of need) {
+    try { v[k] = await resolve(env[k], opts.secrets); }
+    catch (e) { throw configError("Could not read " + k + " from Secret Manager."); }
+  }
+  if (bundled) {
+    let raw, b;
+    try { raw = await resolve(env.CB_SCANNER_KEYS, opts.secrets); } catch (e) { throw configError("Could not read CB_SCANNER_KEYS from Secret Manager."); }
+    try { b = JSON.parse(String(raw).trim()); } catch (e) { b = null; }
+    if (!b || b.v !== 1 || b.kind !== "cleanbyte-scanner-keys" || typeof b.signingKey !== "string" || typeof b.sealKey !== "string")
+      throw configError("CB_SCANNER_KEYS is not the scanner keys bundle from CleanByte (copy it again from the setup page).");
+    v.CB_SCANNER_SIGNING_KEY = b.signingKey; v.CB_SCANNER_SEAL_KEY = b.sealKey;
+  }
+  if (!/^[A-Za-z0-9_-]{43}$/.test(v.CB_SCANNER_TOKEN)) throw configError("CB_SCANNER_TOKEN is not in the expected form (43 characters).");
+  if (!/^https:\/\/|^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?/.test(v.CB_SUPABASE_URL)) throw configError("CB_SUPABASE_URL must start with https://.");
+  if (v.CB_ADMIN_EMAIL.indexOf("@") < 0) throw configError("CB_ADMIN_EMAIL must be an email address.");
+  if (!/^[A-Z2-7]{16}$/.test(String(v.CB_ADMIN_SIGN_FPR).replace(/\s+/g, "").toUpperCase())) throw configError("CB_ADMIN_SIGN_FPR must be the Admin's 16-character key fingerprint (for example ABCD EFGH IJKL MNOP).");
+  if (env.CB_GOOGLE_SA_KEY) {
+    try { v.CB_GOOGLE_SA_KEY = await resolve(env.CB_GOOGLE_SA_KEY, opts.secrets); }
+    catch (e) { throw configError("Could not read CB_GOOGLE_SA_KEY from Secret Manager."); }
+  }
+  let signKey, sealKey, sa = null;
+  try { signKey = await C.importSigningPrivate(C.unb64(v.CB_SCANNER_SIGNING_KEY)); } catch (e) { throw configError("CB_SCANNER_SIGNING_KEY is not a valid signing key."); }
+  try { sealKey = await C.importPrivate(C.unb64(v.CB_SCANNER_SEAL_KEY)); } catch (e) { throw configError("CB_SCANNER_SEAL_KEY is not a valid seal key."); }
+  if (v.CB_GOOGLE_SA_KEY) try {
+    const raw = v.CB_GOOGLE_SA_KEY.trim();
+    sa = JSON.parse(raw[0] === "{" ? raw : Buffer.from(raw, "base64").toString("utf8"));
+    if (!sa.client_email || !sa.private_key) throw new Error();
+  } catch (e) { throw configError("CB_GOOGLE_SA_KEY is not a Google service account key (JSON)."); }
+  // Shown in the first log line: the Admin compares it with CleanByte (People and roles) before approving this scanner.
+  let signFpr = "";
+  try { const j = await globalThis.crypto.subtle.exportKey("jwk", signKey); signFpr = await C.fingerprint({ kty: j.kty, crv: j.crv, x: j.x, y: j.y }); }
+  catch (e) { throw configError("CB_SCANNER_SIGNING_KEY is not a valid signing key."); }
+  return {
+    signFpr, companyId: v.CB_COMPANY_ID, token: v.CB_SCANNER_TOKEN, signKey, sealKey, supabaseUrl: v.CB_SUPABASE_URL,
+    publishableKey: v.CB_PUBLISHABLE_KEY, adminEmail: v.CB_ADMIN_EMAIL, adminFpr: v.CB_ADMIN_SIGN_FPR, saKey: sa,
+    stateBucket: env.CB_STATE_BUCKET || "", stateDir: env.CB_STATE_DIR || "", rootFolder: env.CB_ROOT_FOLDER || "",
+    serviceAccount: env.CB_SERVICE_ACCOUNT || ""
+  };
+}
+
+module.exports = { loadConfig, REQUIRED };

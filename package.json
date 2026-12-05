@@ -1,0 +1,19 @@
+{
+  "name": "cleanbyte-scanner",
+  "version": "1.0.0",
+  "private": true,
+  "description": "CleanByte cloud scanner: reads Google Drive file properties in the client's own Google Cloud, locks and signs the results per department, and sends only locked items to CleanByte.",
+  "license": "SEE LICENSE IN LICENSE.md",
+  "main": "src/main.js",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "start": "node src/main.js",
+    "test": "node --test test/*.test.js",
+    "copy-shared": "node scripts/copy-shared.js"
+  },
+  "dependencies": {
+    "@google-cloud/secret-manager": "8.0.0",
+    "@google-cloud/storage": "9.0.0",
+    "googleapis": "191.0.0"
+  }
+}

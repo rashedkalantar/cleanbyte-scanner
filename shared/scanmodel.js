@@ -1,0 +1,214 @@
+/* CleanByte app: shared scan model (2026-12-03).
+   The rules that find waste (duplicates, leftovers, 3+ years, empty files, public links, large media),
+   the split into department groups and 2,000-file chunks, and incremental updates.
+   Pure functions: no network, no screen. Runs in the browser (window.CBScan) and in the scanner in the
+   client's own cloud (Node). The rules are moved unchanged from live.js. */
+(function (root) {
+  "use strict";
+  var ARCHIVE = "CleanByte Archive", CHUNK = 2000;  // 2,000 files: a sealed chunk stays under the server's 2 MB item cap
+  var TEMP = /^~\$|\.tmp$|\.temp$|\.bak$|\.old$|^copy of |\(\d+\)(\.\w+)?$|[ _-](copy|old|backup)(\s*\d*)?\.\w+$/i;
+  var MEDIA = /^(video|audio)\//;
+
+  function relPath(path) { var p = String(path || "").split(" / "); p.shift(); return p.join("/"); }
+  function topOf(f) { return relPath(f.path).split("/")[0] || ""; }
+  function isArchived(path) { return (" / " + (path || "") + " / ").indexOf(" / " + ARCHIVE + " / ") >= 0; }
+  function plural(n, w, pl) { return n + " " + (n === 1 ? w : pl || w + "s"); }
+
+  // opts: {root:{name}, nFolders, ms, sameName, kept:{id:true}, keepPref, now, groupOf(file)->scope (optional)}
+  function analyse(files, opts) {
+    opts = opts || {};
+    var root = opts.root || { name: "" }, nFolders = opts.nFolders || 0, ms = opts.ms || 0, sameName = opts.sameName;
+    var now = opts.now || Date.now(), Y3 = 3 * 365.25 * 864e5, total = 0, groups = {}, cats = { duplicate: [], temp: [], old: [], large: [], empty: [] }, publicLinks = [];
+    var kept = opts.kept || {}, keepPref = opts.keepPref || null, archived = { files: 0, bytes: 0 };
+    var keptOf = {};  // id of a duplicate -> id of the copy that is kept
+    files.forEach(function (f) {
+      f.bytes = +(f.size || 0); total += f.bytes;
+      // Files in "CleanByte Archive" were dealt with already: counted in storage, never suggested again.
+      if (isArchived(f.path)) { f.archived = true; archived.files++; archived.bytes += f.bytes; return; }
+      if (f.md5Checksum && f.bytes > 0) (groups[f.md5Checksum] = groups[f.md5Checksum] || []).push(f);
+      if (!kept[f.id] && (f.permissions || []).some(function (p) { return p.type === "anyone"; })) publicLinks.push(f);
+    });
+    var flagged = {}, keepers = {};
+    // Files a person chose to Keep are never suggested again (until they undo that choice).
+    function flag(f, why, key, keep) { if (flagged[f.id] || kept[f.id]) return; flagged[f.id] = why; f.why = why; if (keep) f.keep = keep; cats[key].push(f); }
+    // 1. Exact duplicates: one copy is kept, the others are waste.
+    Object.keys(groups).forEach(function (k) {
+      var g = groups[k]; if (g.length < 2) return;
+      // The original is the copy with a clean name (no "(1)", "copy", "~$"…), then the oldest, then the shortest name.
+      g.sort(function (a, b) {
+        // Copies made within the same hour (e.g. one upload) count as the same age.
+        var age = Math.round((Date.parse(a.createdTime) - Date.parse(b.createdTime)) / 3600e3);
+        var pref = keepPref ? (topOf(b) === keepPref) - (topOf(a) === keepPref) : 0;  // a learned skill: keep the copy in this folder
+        return pref || (TEMP.test(a.name) - TEMP.test(b.name)) || age || (a.name.length - b.name.length);
+      });
+      keepers[g[0].id] = true; // the kept copy is never suggested for deletion (it can still be listed for review)
+      g.slice(1).forEach(function (f) { keptOf[f.id] = g[0]; flag(f, "Exact duplicate of \"" + g[0].name + "\"", "duplicate", g[0].path + " / " + g[0].name); });
+    });
+    files.forEach(function (f) {
+      if (f.archived) return;
+      if (f.mimeType.indexOf("application/vnd.google-apps") === 0) return; // Google Docs etc. have no size
+      var big = (MEDIA.test(f.mimeType) || /\.(zip|iso|dmg|mov|mp4)$/i.test(f.name)) && f.bytes > 20e6;
+      if (keepers[f.id]) { if (big) flag(f, "Large media or archive", "large"); return; }
+      if (f.bytes === 0) flag(f, "Empty file", "empty");
+      else if (TEMP.test(f.name)) flag(f, "Temporary or leftover copy", "temp");
+      else if (now - Date.parse(f.modifiedTime) > Y3 && (!f.viewedByMeTime || now - Date.parse(f.viewedByMeTime) > Y3)) flag(f, "Not changed or opened in 3+ years", "old");
+      else if (big) flag(f, "Large media or archive", "large");
+    });
+    // Large media is listed for review, not counted as waste (big is not the same as unneeded).
+    var waste = 0; Object.keys(cats).forEach(function (k) { if (k !== "large") cats[k].forEach(function (f) { waste += f.bytes; }); });
+    var pct = total ? waste / total : 0;
+    var score = Math.max(0, Math.min(100, Math.round(100 - pct * 120 - Math.min(20, publicLinks.length * 4) - Math.min(10, cats.empty.length))));
+    var slim = function (f) { return { id: f.id, name: f.name, path: f.path, bytes: f.bytes, why: f.why || "", keep: f.keep || "", modified: f.modifiedTime, owner: f.owners && f.owners[0] ? f.owners[0].displayName : "", link: f.webViewLink || "", mime: f.mimeType, dp: f.dp || "", rev: f.rev || "",
+      md5: f.md5Checksum || "", created: f.createdTime || "", viewed: f.viewedByMeTime || "", pub: (f.permissions || []).some(function (x) { return x.type === "anyone"; }) }; };
+    var wasteFiles = [].concat(cats.duplicate, cats.temp, cats.old, cats.large, cats.empty).sort(function (a, b) { return b.bytes - a.bytes; });
+    publicLinks.forEach(function (f) { if (!f.why) f.why = "Shared with anyone who has the link"; });
+    // Each plan: what the AI suggests (type) and the other actions a person may choose instead (choices).
+    function plan(id, type, title, list, choices) { var fl = list.slice().sort(function (a, b) { return b.bytes - a.bytes; }); return { id: id, type: type, title: title, files: fl.map(slim), bytes: fl.reduce(function (t, f) { return t + f.bytes; }, 0), choices: choices }; }
+    var plans = [
+      plan("dup", "keepone", plural(cats.duplicate.length, "exact duplicate") + " (one copy of each is kept)", cats.duplicate, ["keepone", "keeponearchive", "keep", "owner", "cold"]),
+      plan("temp", "delete", plural(cats.temp.length, "temporary file") + " and leftover copies", cats.temp, ["delete", "archive", "compress", "keep", "owner"]),
+      plan("old", "archive", plural(cats.old.length, "file") + " not changed or opened in 3+ years", cats.old, ["archive", "delete", "compress", "keep", "owner", "cold"]),
+      plan("empty", "delete", plural(cats.empty.length, "empty file"), cats.empty, ["delete", "keep"]),
+      plan("large", "archive", plural(cats.large.length, "large media file") + " and archives", cats.large, ["archive", "delete", "compress", "keep", "owner", "cold"]),
+      plan("public", "unshare", plural(publicLinks.length, "file") + " shared with anyone who has the link", publicLinks, ["unshare", "keep"])
+    ].filter(function (p) { return p.files.length; });
+    // One flat list of findings (a file can be in "public" as well as another category).
+    var findings = [];
+    Object.keys(cats).forEach(function (k) {
+      cats[k].forEach(function (f) { var o = { id: f.id, cat: k, why: f.why, keep: f.keep || "", bytes: f.bytes }; if (keptOf[f.id]) o.keptId = keptOf[f.id].id; findings.push(o); });
+    });
+    publicLinks.forEach(function (f) { findings.push({ id: f.id, cat: "public", why: "Shared with anyone who has the link", keep: "", bytes: f.bytes }); });
+    return {
+      v: 3, when: now, folder: root.name, sameName: sameName, files: files.length, folders: nFolders, total: total, waste: waste, pct: pct, score: score, ms: ms, archived: archived,
+      cats: Object.keys(cats).map(function (k) { return [k, cats[k].length, cats[k].reduce(function (t, f) { return t + f.bytes; }, 0)]; }),
+      top: wasteFiles.slice(0, 40).map(slim), all: files.map(slim), publicLinks: publicLinks.slice(0, 20).map(slim), plans: plans,
+      findings: findings, slim: slim
+    };
+  }
+
+  // map = {owners: {email -> deptId}, left: [emails], sharedDriveIds?: [ids]}. Normalised once per map object.
+  var normCache = typeof WeakMap !== "undefined" ? new WeakMap() : null;
+  function norm(map) {
+    var n = normCache && normCache.get(map); if (n) return n;
+    n = { owners: {}, left: {}, drives: map.sharedDriveIds ? {} : null };
+    Object.keys(map.owners || {}).forEach(function (k) { n.owners[k.toLowerCase()] = map.owners[k]; });
+    (map.left || []).forEach(function (e) { n.left[String(e).toLowerCase()] = true; });
+    if (n.drives) map.sharedDriveIds.forEach(function (d) { n.drives[d] = true; });
+    if (normCache) normCache.set(map, n);
+    return n;
+  }
+  // Any file in a shared drive goes to dept:shared. If map.sharedDriveIds is given, only those drives count;
+  // a file whose driveId is not in that list is treated like any other file (grouped by its owner).
+  function groupFor(file, map) {
+    var n = norm(map || {});
+    if (file.driveId && (!n.drives || n.drives[file.driveId])) return "dept:shared";
+    var o = file.owners && file.owners[0], email = o && o.emailAddress ? String(o.emailAddress).toLowerCase() : "";
+    if (email && n.left[email]) return "dept:former";
+    return email && n.owners[email] ? "dept:" + n.owners[email] : "dept:unassigned";
+  }
+
+  function emptyTotals() { return { files: 0, bytes: 0, wasteFiles: 0, wasteBytes: 0 }; }
+  // Stable home chunk: the first bits of a hash of the file id. A group starts with one bucket (""); a bucket
+  // that grows past CHUNK files is split by the next bit, and only that bucket. Buckets never merge, so a
+  // chunk keeps its id while files come and go.
+  function hash(id) { var h = 0x811c9dc5; id = String(id); for (var i = 0; i < id.length; i++) { h ^= id.charCodeAt(i); h = Math.imul(h, 16777619); } return h >>> 0; }
+  function bitsOf(id) { var h = hash(id), s = ""; for (var i = 31; i >= 0; i--) s += (h >>> i) & 1; return s; }
+  function bucketOf(bits, leaves) { for (var l = 0; l <= 32; l++) if (leaves[bits.slice(0, l)]) return bits.slice(0, l); return ""; }
+  function chunkId(prefix) { return "b:" + prefix; }
+  var GENERIC = "Exact duplicate of a file in another group";
+
+  // files: raw files (after analyse); findings: analyse().findings; leaves (optional): {scope: [prefixes]} from an earlier split.
+  // Returns {scope: {chunks: [{n, files, findings}], totals, leaves}}, chunk ids "b:<bits>", at most CHUNK (2,000) files each.
+  function split(files, findings, map, slim, leavesIn) {
+    var scopes = {}, fin = {}, groupOf = {}, byId = {};
+    files.forEach(function (f) { byId[f.id] = f; groupOf[f.id] = groupFor(f, map); });
+    findings.forEach(function (x) { fin[x.id] = fin[x.id] || []; fin[x.id].push(x); });
+    var lists = {};
+    files.forEach(function (f) { (lists[groupOf[f.id]] = lists[groupOf[f.id]] || []).push(f); });
+    Object.keys(lists).forEach(function (g) {
+      var leaves = {}, order = (leavesIn && leavesIn[g]) || [""], totals = emptyTotals(), buckets = {};
+      order.forEach(function (p) { leaves[p] = true; });
+      lists[g].forEach(function (f) { f.__bits = bitsOf(f.id); });
+      var again = true;
+      while (again) {
+        again = false; buckets = {};
+        lists[g].forEach(function (f) { var p = bucketOf(f.__bits, leaves); (buckets[p] = buckets[p] || []).push(f); });
+        Object.keys(buckets).forEach(function (p) {
+          if (buckets[p].length > CHUNK && p.length < 32) { delete leaves[p]; leaves[p + "0"] = true; leaves[p + "1"] = true; again = true; }
+        });
+      }
+      var chunks = [];
+      Object.keys(buckets).sort().forEach(function (p) {
+        var fs = [], fn = [];
+        buckets[p].sort(function (a, b) { return a.id < b.id ? -1 : a.id > b.id ? 1 : 0; }).forEach(function (f) {
+          var mine = fin[f.id] || [], cross = false;
+          mine.forEach(function (x) {
+            var item = { id: x.id, cat: x.cat, why: x.why, keep: x.keep, bytes: x.bytes };
+            if (x.keptId) {
+              item.keptId = x.keptId;
+              var k = byId[x.keptId];
+              if (k && groupOf[k.id] !== g) { cross = true; item.keptInOtherGroup = true; item.why = GENERIC; item.keep = ""; }
+            }
+            fn.push(item);
+            if (x.cat !== "large" && x.cat !== "public") { totals.wasteFiles++; totals.wasteBytes += x.bytes; }
+          });
+          var rec = slim ? slim(f) : Object.assign({}, f);
+          // The record is built after the group is known: nothing about a kept copy in another group is copied in.
+          if (cross) { rec.why = GENERIC; rec.keep = ""; }
+          delete rec.__bits;
+          fs.push(rec); totals.files++; totals.bytes += +f.bytes || 0;
+        });
+        chunks.push({ n: chunkId(p), files: fs, findings: fn });
+      });
+      lists[g].forEach(function (f) { delete f.__bits; });
+      scopes[g] = { chunks: chunks, totals: totals, leaves: Object.keys(leaves).sort() };
+    });
+    return scopes;
+  }
+
+  var WORK = ["bytes", "why", "keep", "archived", "__bits"];
+  function clean(f) { var o = {}; Object.keys(f).forEach(function (k) { if (WORK.indexOf(k) < 0) o[k] = f[k]; }); return o; }
+  function leavesOf(scopes) { var l = {}; Object.keys(scopes || {}).forEach(function (g) { l[g] = scopes[g].leaves; }); return l; }
+
+  // The whole picture from raw files: {files:{id:file}, map, opts, scopes}. The caller's files are copied, never changed.
+  function build(files, map, opts, leaves) {
+    var own = files.map(clean), res = analyse(own.map(function (f) { return Object.assign({}, f); }), opts), st = { files: {}, map: map || {}, opts: opts || {} };
+    own.forEach(function (f) { st.files[f.id] = f; });
+    // analyse() filled bytes/why on its own copies; give split those copies' results via the slim records.
+    var worked = {}; res.all.forEach(function (r) { worked[r.id] = r; });
+    var forSplit = own.map(function (f) { return Object.assign({ bytes: worked[f.id].bytes }, f); });
+    st.scopes = split(forSplit, res.findings, map || {}, function (f) { var r = Object.assign({}, worked[f.id]); return r; }, leaves);
+    return st;
+  }
+
+  function sig(c) { return JSON.stringify(c); }
+  // changes: [{type:"upsert", file} | {type:"remove", id}].
+  // Returns {state, changedScopes: {scope: {changed:[chunk ids to rewrite], removed:[chunk ids to delete]}}, removedScopes:[scopes that no longer exist]}.
+  // Note: this re-analyses every file in the state (cost grows with the total number of files; accepted for now).
+  // Only chunks whose content differs are listed; chunk ids are stable, so one change normally touches one chunk.
+  function applyChanges(state, changes) {
+    var files = {}; Object.keys(state.files).forEach(function (id) { files[id] = state.files[id]; });
+    (changes || []).forEach(function (c) { if (c.type === "upsert" && c.file) files[c.file.id] = c.file; else if (c.type === "remove") delete files[c.id]; });
+    var next = build(Object.keys(files).map(function (id) { return files[id]; }), state.map, state.opts, leavesOf(state.scopes)), changedScopes = {}, removedScopes = [];
+    function ids(arr) { var m = {}; (arr || []).forEach(function (c) { m[c.n] = sig(c); }); return m; }
+    var all = {}; Object.keys(state.scopes).concat(Object.keys(next.scopes)).forEach(function (g) { all[g] = true; });
+    Object.keys(all).forEach(function (g) {
+      var a = ids((state.scopes[g] || {}).chunks), b = ids((next.scopes[g] || {}).chunks), ch = [], rm = [];
+      Object.keys(b).forEach(function (n) { if (a[n] !== b[n]) ch.push(n); });
+      Object.keys(a).forEach(function (n) { if (!(n in b)) rm.push(n); });
+      if (!next.scopes[g]) removedScopes.push(g);
+      if (ch.length || rm.length) changedScopes[g] = { changed: ch.sort(), removed: rm.sort() };
+    });
+    return { state: next, changedScopes: changedScopes, removedScopes: removedScopes };
+  }
+
+  // Counts only (no names): safe to share with the server.
+  function statusOf(scopes, checkedAt) {
+    var groups = {};
+    Object.keys(scopes).forEach(function (g) { var t = scopes[g].totals; groups[g] = { files: t.files, bytes: t.bytes, wasteFiles: t.wasteFiles, wasteBytes: t.wasteBytes }; });
+    return { checkedAt: checkedAt || Date.now(), groups: groups };
+  }
+
+  var api = { analyse: analyse, groupFor: groupFor, split: split, build: build, applyChanges: applyChanges, statusOf: statusOf, CHUNK: CHUNK, TEMP: TEMP };
+  if (typeof module !== "undefined" && module.exports) module.exports = api; else root.CBScan = api;
+})(typeof window !== "undefined" ? window : this);
