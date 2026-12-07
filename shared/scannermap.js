@@ -16,7 +16,14 @@
    The scanner checks, before using anything in the map:
      - the Admin's signing key fingerprint equals the one in the scanner's own setup (CB_ADMIN_SIGN_FPR);
      - the signature; the company; the counter is not lower than the highest it has seen (no rollback);
-     - and later, that every public key the server hands it matches keys[scope] (version and fingerprint). */
+     - and later, that every public key the server hands it matches keys[scope] (version and fingerprint).
+
+   Map v2 (part 3, task 5, 2026-12-06): the same fields plus
+     records: {<scope>: {<folderId>: {type, admin, raise?}}}  confirmed record folders as readers honour them
+              (records.js mergeForScanner of the dashboard's readRecords for Google Drive), and
+     periods: {accounting, tax, vat}  keeping periods in whole years (1 to 100), as set in the settings.
+   The signed bytes and the TAG do not change; doc.v says which format it is. A v1 map still opens: the scanner then
+   uses the guesses and the default periods (recordsOpts). */
 (function (root) {
   "use strict";
   var C = (typeof module === "object" && module.exports) ? require("./cbcrypto.js") : root.CBCrypto;
@@ -33,10 +40,31 @@
   function fail(msg) { return new C.CBLockError(msg); }
   function normFpr(f) { return String(f || "").replace(/\s+/g, "").toUpperCase(); }
   function whole(n) { return typeof n === "number" && n >= 1 && Math.floor(n) === n; }
+  var node = typeof module === "object" && module.exports;
+  function RC() { return node ? require("./records.js") : root.CBRecords; }   // looked up when used (load order)
+  var TYPES = ["accounting", "tax", "vat", "personal", "none"], PERIOD_KEYS = ["accounting", "tax", "vat"];
+  function plain(o) { return !!o && typeof o === "object" && !Array.isArray(o); }
+  function checkRecords(recs) {
+    if (!plain(recs)) throw new Error("The scanner map's record list is not in a known format.");
+    Object.keys(recs).forEach(function (s) {
+      if (!SCOPE.test(s) || !plain(recs[s])) throw new Error("The scanner map has a record entry for a group CleanByte cannot use.");
+      Object.keys(recs[s]).forEach(function (id) {
+        var e = recs[s][id];
+        if (!id || id.length > 1024 || !plain(e) || TYPES.indexOf(e.type) < 0 || typeof e.admin !== "boolean")
+          throw new Error("The scanner map has a record entry CleanByte cannot use.");
+        if (e.raise !== undefined && (!Array.isArray(e.raise) || e.raise.some(function (t) { return TYPES.indexOf(t) < 0; })))
+          throw new Error("The scanner map has a record entry CleanByte cannot use.");
+      });
+    });
+  }
+  function checkPeriods(p) {
+    if (!plain(p) || PERIOD_KEYS.some(function (k) { return !whole(p[k]) || p[k] > 100; }))
+      throw new Error("The scanner map's keeping periods must be whole years from 1 to 100.");
+  }
 
   // Throws a plain-English error for a doc that is not a valid scanner map.
   function check(doc) {
-    if (!doc || typeof doc !== "object" || doc.v !== 1) throw new Error("The scanner map is not in a known format.");
+    if (!doc || typeof doc !== "object" || (doc.v !== 1 && doc.v !== 2)) throw new Error("The scanner map is not in a known format.");
     if (typeof doc.companyId !== "string" || !doc.companyId) throw new Error("The scanner map has no company.");
     if (!whole(doc.counter)) throw new Error("The scanner map counter must be a whole number from 1.");
     if (typeof doc.issuedAt !== "number") throw new Error("The scanner map has no date.");
@@ -56,6 +84,7 @@
         throw new Error("The scanner map has a key entry CleanByte cannot use.");
     });
     if (!doc.keys.company) throw new Error("The scanner map has no company key.");
+    if (doc.v === 2) { checkRecords(doc.records); checkPeriods(doc.periods); }
     return doc;
   }
 
@@ -101,6 +130,14 @@
     return m;
   }
 
-  var api = { makeOwnerMap: makeOwnerMap, openOwnerMap: openOwnerMap, check: check, scanMap: scanMap, canon: canon, normFpr: normFpr, TAG: TAG };
-  if (typeof module === "object" && module.exports) module.exports = api; else root.CBScannerMap = api;
+  // What the scanner's records rules use (always copies): confirmed folders and periods from a v2 map; a v1 map
+  // gives no confirmed folders (the guesses protect) and the default periods.
+  function recordsOpts(doc) {
+    var v2 = doc && doc.v === 2;
+    return { maps: v2 ? JSON.parse(JSON.stringify(doc.records)) : {},
+      periods: v2 ? { accounting: doc.periods.accounting, tax: doc.periods.tax, vat: doc.periods.vat } : Object.assign({}, RC().DEFAULT_PERIODS) };
+  }
+
+  var api = { makeOwnerMap: makeOwnerMap, openOwnerMap: openOwnerMap, check: check, scanMap: scanMap, recordsOpts: recordsOpts, canon: canon, normFpr: normFpr, TAG: TAG };
+  if (node) module.exports = api; else root.CBScannerMap = api;
 })(typeof globalThis !== "undefined" ? globalThis : this);

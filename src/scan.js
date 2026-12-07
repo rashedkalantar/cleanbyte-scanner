@@ -23,6 +23,9 @@
 //   scan-google/<dept scope>/<b:bits>  {v:1, files, findings}
 //   scan-google/<dept scope>/meta      {v:1, when, folder, folders, sameName, ms, totals, leaves}
 //   scan-status-google (company)       {v:1, source, by, folder, checkedAt, groups, lastFull, changes}  numbers only
+//                                      (groups carry audit numbers per group: scanmodel.statusOf)
+// Records (part 3): files carry pids (ancestor folder ids); a v2 map brings the confirmed record folders and keeping
+// periods, so records still inside their keeping period are never counted as waste nor put in a delete-type plan.
 // each inside the vault box {v: "<json text>" | null (removed), at}, locked with keyring.writeItem.
 "use strict";
 const nodeCrypto = require("crypto");
@@ -68,6 +71,21 @@ function pathOf(parents, driveId, folders, root) {
   }
   if (root) return null;
   return [driveId ? "Shared drive" : "My Drive"].concat(names).join(" / ");
+}
+
+// Rule R1 (part 3): the ancestor folder ids of a file, nearest first, up to and including the root (scan folder) or the
+// top folder (My Drive or the shared drive), the same walk as pathOf. Record confirmations are kept per folder id.
+function pidsOf(parents, folders, root) {
+  const ids = [];
+  let p = parents && parents[0], depth = 0;
+  while (p && depth++ < 200) {
+    ids.push(p);
+    if (root && p === root.id) break;
+    const f = folders[p];
+    if (!f) break;
+    p = f.parents && f.parents[0];
+  }
+  return ids;
 }
 
 // Which public keys may be used: only those matching the Admin-signed map (version and fingerprint).
@@ -346,10 +364,13 @@ async function runInner(deps, opts, ledger, saveLedger, lease) {
 
   // 3. The shared scan model (always a fresh map object).
   const map = M.scanMap(doc); map.left = Array.from(left).sort();
-  const files = read.files, fileList = Object.keys(files).map((id) => files[id]);
+  const files = read.files, fileList = Object.keys(files).map((id) => Object.assign({}, files[id], { pids: pidsOf(files[id].parents, read.folders, read.root) }));
   const sameRoot = prev && prev.rootName === rootName;
   const ms = mode === "full" ? now() - t0 : (prev && prev.ms) || 0;
-  const st = S.build(fileList, map, { root: { name: rootName || "Google Drive" }, nFolders: read.nFolders, ms, sameName: read.sameName, now: t0 }, sameRoot ? prev.leaves : undefined);
+  // Records (part 3): confirmed folders and keeping periods from a v2 map; a v1 map gives the guesses and default
+  // periods. Each file uses the map of its own department, exactly as the dashboard does.
+  const records = Object.assign(M.recordsOpts(doc), { groupOf: (f) => S.groupFor(f, map) });
+  const st = S.build(fileList, map, { root: { name: rootName || "Google Drive" }, nFolders: read.nFolders, ms, sameName: read.sameName, now: t0, records }, sameRoot ? prev.leaves : undefined);
 
   // 4. What to send: items whose content changed (times excluded), items of groups whose key changed, removals.
   const pHashes = (prev && prev.hashes) || {}, pKeyVer = (prev && prev.keyVer) || {};
@@ -466,4 +487,4 @@ async function runInner(deps, opts, ledger, saveLedger, lease) {
   return summary;
 }
 
-module.exports = { run, pathOf, approveKeys, belongs, NOT_APPROVED };
+module.exports = { run, pathOf, pidsOf, approveKeys, belongs, NOT_APPROVED };

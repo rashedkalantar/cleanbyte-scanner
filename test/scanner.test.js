@@ -286,6 +286,8 @@ test("scanner output reads back through the dashboard's deptscan.assemble", { sk
   const a = DS.assemble(io, "google");
   assert.strictEqual(a.files, 6);
   assert.strictEqual(a.status.by, "scanner");
-  assert.ok(a.plans.some((p) => p.id === "dup"));
+  // The duplicated file is an invoice (a possible record), so since 2026-12-06 it is not in a delete-type "dup" plan.
+  // (Showing the protected "duprec" plan in the dashboard comes with the Approvals task.)
+  assert.ok(!a.plans.some((p) => p.id === "dup"));
   assert.strictEqual(a.folder, "CleanByte test folder");
 });

@@ -30,6 +30,8 @@ async function mapDoc(w, o) {
   const doc = { v: 1, companyId: o.companyId || CO, counter: o.counter || 1, issuedAt: 1, adminId: "admin-1",
     owners: { "alice@co.example": "finance", "bob@co.example": "hr" }, left: [], sharedDriveIds: ["sd1"], keys };
   if (o.noDrives) delete doc.sharedDriveIds;   // no list: every shared drive the admin account can see
+  // Map v2: confirmed record folders and keeping periods.
+  if (o.records || o.periods) { doc.v = 2; doc.records = o.records || {}; doc.periods = o.periods || { accounting: 10, tax: 7, vat: 5 }; }
   return doc;
 }
 async function envelope(w, o) {

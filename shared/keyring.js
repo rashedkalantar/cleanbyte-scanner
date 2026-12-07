@@ -459,6 +459,8 @@
     if (Array.isArray(who.scopes)) return scope.indexOf("dept:") === 0 && who.scopes.indexOf(scope) >= 0;
     if (isPerson(scope)) return scope === "person:" + signerId;
     if (who.role === "admin" || who.role === "super_admin") return true;
+    // Admin record confirmations "records-<source>/<dept scope>" (part 3 review fix 1; migration 0021): Admins only.
+    if (typeof name === "string" && /^records-(?:google|dropbox)\//.test(name)) return false;
     if (scope.indexOf("dept:") === 0) return who.role === "dept_head" && Array.isArray(who.depts) && who.depts.indexOf(scope.slice(5)) >= 0;
     return false;
   }
@@ -481,6 +483,15 @@
     var rev; try { rev = revOf(row.rev); } catch (e) { throw new C.CBLockError("This item's signature is not valid."); }
     if (!(await C.verify(who.publicJwk, signedBytes(me.companyId, row.scope, row.name, rev, row.version, row.blob), sig)))
       throw new C.CBLockError("This item's signature is not valid.");
+  }
+
+  // Who signed a row, for readers that weigh an item by its writer's role (part 3: record confirmations from someone
+  // who is not an Admin can only make protection stricter). {id, role} from signerKeys (role null for a scanner),
+  // or null for an unsigned row or an unknown signer. Call after readItem accepted the row.
+  function signerOf(row, signerKeys) {
+    if (!row || typeof row.signer !== "string" || !signerKeys || !Object.prototype.hasOwnProperty.call(signerKeys, row.signer)) return null;
+    var who = signerKeys[row.signer] || {};
+    return { id: row.signer, role: who.scopes ? null : (who.role || null) };
   }
 
   async function readItem(me, row, signerKeys, opts) {
@@ -506,6 +517,6 @@
   var api = { createCompany: createCompany, newMember: newMember, unlockMember: unlockMember,
     unlockMemberWithPrf: unlockMemberWithPrf, addPasskey: addPasskey, resetPassphrase: resetPassphrase,
     pinRecovery: pinRecovery, openScopes: openScopes, newScope: newScope, grant: grant, rotate: rotate,
-    writeItem: writeItem, readItem: readItem, recover: recover, addSigningKey: addSigningKey, setCompanySigned: setCompanySigned, mayWrite: mayWrite, canon: canon };
+    writeItem: writeItem, readItem: readItem, signerOf: signerOf, recover: recover, addSigningKey: addSigningKey, setCompanySigned: setCompanySigned, mayWrite: mayWrite, canon: canon };
   if (typeof module === "object" && module.exports) module.exports = api; else root.CBKeyring = api;
 })(typeof globalThis !== "undefined" ? globalThis : this);
