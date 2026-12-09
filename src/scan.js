@@ -332,7 +332,7 @@ async function runInner(deps, opts, ledger, saveLedger, lease) {
   if (!keys || keys.company_id !== config.companyId) throw serverError("The CleanByte server answered for a different company than this scanner's setup (CB_COMPANY_ID).");
   if (typeof keys.scanner_id !== "string" || !keys.scanner_id) throw serverError("The CleanByte server did not say which scanner this is.");
   let doc;
-  try { doc = await M.openOwnerMap(keys.owner_map, config.sealKey, { companyId: config.companyId, adminFingerprint: config.adminFpr, minCounter: ledger.counter || 0 }); }
+  try { doc = await M.openOwnerMap(keys.owner_map, config.sealKey, { companyId: config.companyId, adminFingerprint: config.adminFpr, minCounter: ledger.counter || 0, sealPublicJwk: config.sealPublicJwk }); }
   catch (e) { throw serverError(e.message); }
   if (doc.counter > (ledger.counter || 0)) { ledger.counter = doc.counter; await saveLedger(); }
   const { approved, notes } = await approveKeys(keys, doc, config.companyId);
@@ -482,6 +482,22 @@ async function runInner(deps, opts, ledger, saveLedger, lease) {
       tokens: read.tokens, lastFull, ms, hashes, keyVer, tombVer, wrote, checkedAt: t0 },
     files, folders: read.folders, scopes: st.scopes
   });
+  // 7. Billing (2026-12-07): after a full run only, report the total size of every file seen (all departments
+  // together) and one storage source. Numbers only. One single attempt, raced against a timeout (default 10 s):
+  // a failure or a hang is logged and never fails or holds up the run. It stays here, while the lease is held, so
+  // the call is counted in this run's pacing ledger; the bound keeps it far inside the lease time.
+  if (mode === "full" && typeof supabase.usage === "function") {
+    const total = Object.keys(st.scopes).reduce((a, g) => a + ((st.scopes[g].totals && +st.scopes[g].totals.bytes) || 0), 0);
+    const limitMs = deps.usageTimeout || 10000;
+    let timer = null;
+    const timeout = new Promise((resolve) => { timer = setTimeout(() => resolve("timeout"), limitMs); });
+    try {
+      const r = await Promise.race([Promise.resolve().then(() => supabase.usage(total, 1)), timeout]);
+      if (r === "timeout") log("The data size for billing got no answer within " + Math.round(limitMs / 1000) + " s; the next full run reports it again.");
+      else if (!r || r.ok !== true) log("The data size for billing was not accepted (" + ((r && r.error) || "no answer") + "); the next full run reports it again.");
+    } catch (e) { log("The data size for billing could not be sent (" + (e && e.message ? e.message : String(e)) + "); the next full run reports it again."); }
+    finally { clearTimeout(timer); }
+  }
   const summary = { mode, files: fileList.length, sent, withheld: Array.from(withheld).sort() };
   log("Done (" + mode + "): " + summary.files + " files, " + sent + " locked items sent" + (summary.withheld.length ? ", " + summary.withheld.length + " group(s) held back" : "") + ".");
   return summary;

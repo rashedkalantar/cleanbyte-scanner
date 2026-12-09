@@ -1,6 +1,7 @@
-// Talks to the CleanByte server (Supabase) through exactly two functions, with the scanner's token:
+// Talks to the CleanByte server (Supabase) through exactly three functions, with the scanner's token:
 //   scanner_keys(token)        -> company id, scanner id, newest public keys, the sealed scanner map
 //   scanner_put(token, items)  -> {ok: true, saved} | {ok: false, code, error, hint} (HTTP 200 either way)
+//   scanner_usage(token, bytes, sources) -> {ok: true} | {ok: false, error}: the data size for billing (numbers only)
 // Only locked items are ever sent (see scan.js). Calls are retried on "too many calls" (PT429) and on network or
 // server hiccups, with growing waits, and paced to at most 55 calls per 10 minutes. A wrong or revoked token (PT401)
 // stops the run at once.
@@ -68,11 +69,33 @@ function createSupabase(opts) {
     throw serverError("The CleanByte server could not be reached after " + tries + " tries (" + lastProblem + ").");
   }
 
+  // The billing report: one single attempt, no retries and no pacing wait (it must never hold up the end of a run).
+  // The call still counts in the pacing history. Aborted after usageTimeout ms (default 10 s).
+  async function usageOnce(bytes, sources) {
+    calls.push(now());
+    const ctl = typeof AbortController === "function" ? new AbortController() : null;
+    const t = ctl ? setTimeout(() => ctl.abort(), opts.usageTimeout || 10000) : null;
+    if (t && t.unref) t.unref();
+    try {
+      const res = await doFetch(url + "/rest/v1/rpc/scanner_usage", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", apikey: opts.publishableKey },
+        body: JSON.stringify({ p_token: opts.token, p_bytes: Math.max(0, Math.round(Number(bytes) || 0)), p_sources: Math.max(0, Math.round(Number(sources) || 0)) }),
+        signal: ctl ? ctl.signal : undefined
+      });
+      const text = await res.text();
+      let data = null; try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
+      if (res.status !== 200) return { ok: false, error: "server answered " + res.status + (data && data.code ? " (" + data.code + ")" : "") };
+      return data;
+    } finally { if (t) clearTimeout(t); }
+  }
+
   return {
     setHistory: (list) => { calls = (Array.isArray(list) ? list : []).filter((t) => typeof t === "number").sort((a, b) => a - b); },
     history: () => calls.filter((t) => t > now() - WINDOW),
     keys: () => rpc("scanner_keys", { p_token: opts.token }),
-    put: (items) => rpc("scanner_put", { p_token: opts.token, p_items: items })
+    put: (items) => rpc("scanner_put", { p_token: opts.token, p_items: items }),
+    usage: usageOnce
   };
 }
 

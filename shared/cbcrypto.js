@@ -48,8 +48,10 @@
     return { publicJwk: { kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y }, privateKey: kp.privateKey };
   }
   async function exportPrivate(privateKey) { return new Uint8Array(await subtle().exportKey("pkcs8", privateKey)); }
-  function importPrivate(bytes) {
-    return subtle().importKey("pkcs8", u8(bytes), { name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+  // extractable: true unless the caller never exports the key again (CASA 7b: then pass false). Scope and member keys
+  // stay extractable: they are re-sealed (grant, rotate) and re-locked under a new passphrase or passkey.
+  function importPrivate(bytes, extractable) {
+    return subtle().importKey("pkcs8", u8(bytes), { name: "ECDH", namedCurve: "P-256" }, extractable !== false, ["deriveBits"]);
   }
 
   // Writer signatures (part 2, 2026-12-03): ECDSA P-256 with SHA-256; signatures are the 64-byte r|s form.
@@ -58,8 +60,8 @@
     var jwk = await subtle().exportKey("jwk", kp.publicKey);
     return { publicJwk: { kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y }, privateKey: kp.privateKey };
   }
-  function importSigningPrivate(bytes) {
-    return subtle().importKey("pkcs8", u8(bytes), { name: "ECDSA", namedCurve: "P-256" }, true, ["sign"]);
+  function importSigningPrivate(bytes, extractable) {
+    return subtle().importKey("pkcs8", u8(bytes), { name: "ECDSA", namedCurve: "P-256" }, extractable !== false, ["sign"]);
   }
   async function sign(privateKey, bytes) {
     return new Uint8Array(await subtle().sign({ name: "ECDSA", hash: "SHA-256" }, privateKey, u8(bytes)));
@@ -88,24 +90,63 @@
     } catch (e) { throw new CBLockError("Could not unlock this."); }
   }
 
-  async function sealKey(shared) {
+  /* Sealed boxes {epk, iv, ct} (CASA 7a, 2026-12-07). The format is told by epk itself, so every stored shape
+     (scopes.sealed, item blob.k, scanner map envelope) and the server's shape checks stay as they are:
+       v1: epk = the ephemeral public key, raw (65 bytes, first byte 0x04). HKDF info "CleanByte sealed box v1".
+       v2: epk = 0x02 + the ephemeral public key raw (66 bytes). HKDF info "CleanByte sealed box v2" || ephemeral
+           public key raw || recipient public key raw, so the key is bound to both public keys.
+     Anything else is refused. seal() writes v2; {version: 1} writes v1 (only for readers that do not know v2 yet).
+     openSealed() opens both; for v2 it needs the recipient's public key: opts.publicJwk, else it is read from the
+     private key (extractable keys only). */
+  var V1_INFO = TE.encode("CleanByte sealed box v1"), V2_INFO = TE.encode("CleanByte sealed box v2"), V2_TAG = 0x02;
+  function concat() {
+    var n = 0, i; for (i = 0; i < arguments.length; i++) n += arguments[i].length;
+    var out = new Uint8Array(n), at = 0;
+    for (i = 0; i < arguments.length; i++) { out.set(arguments[i], at); at += arguments[i].length; }
+    return out;
+  }
+  async function sealKey(shared, info) {
     var hk = await subtle().importKey("raw", shared, "HKDF", false, ["deriveKey"]);
-    return subtle().deriveKey({ name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0), info: TE.encode("CleanByte sealed box v1") },
+    return subtle().deriveKey({ name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0), info: info || V1_INFO },
       hk, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
   }
-  async function seal(publicJwk, bytes, aad) {
+  async function rawPublic(publicJwk) {
+    var pub = await subtle().importKey("jwk", { kty: "EC", crv: "P-256", x: publicJwk.x, y: publicJwk.y }, { name: "ECDH", namedCurve: "P-256" }, true, []);
+    return new Uint8Array(await subtle().exportKey("raw", pub));
+  }
+  // Which format a stored epk is: {version, epk (the raw ephemeral key)}. Throws on anything else.
+  function sealedFormat(epkBytes) {
+    var e = u8(epkBytes);
+    if (e.length === 65 && e[0] === 0x04) return { version: 1, epk: e };
+    if (e.length === 66 && e[0] === V2_TAG && e[1] === 0x04) return { version: 2, epk: e.slice(1) };
+    throw new CBLockError("Could not unlock this.");
+  }
+  async function seal(publicJwk, bytes, aad, opts) {
+    var version = opts && opts.version === 1 ? 1 : 2;
     var pub = await subtle().importKey("jwk", publicJwk, { name: "ECDH", namedCurve: "P-256" }, false, []);
-    var eph = await subtle().generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+    // CASA 7b: the ephemeral private key is never exported (its public half always can be).
+    var eph = await subtle().generateKey({ name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
     var shared = await subtle().deriveBits({ name: "ECDH", public: pub }, eph.privateKey, 256);
     var epk = new Uint8Array(await subtle().exportKey("raw", eph.publicKey));
-    var box = await lock(await sealKey(shared), bytes, aad);
-    return { epk: epk, iv: box.iv, ct: box.ct };
+    if (version === 1) {
+      var box1 = await lock(await sealKey(shared, V1_INFO), bytes, aad);
+      return { epk: epk, iv: box1.iv, ct: box1.ct };
+    }
+    var info = concat(V2_INFO, epk, await rawPublic(publicJwk));
+    var box = await lock(await sealKey(shared, info), bytes, aad);
+    return { epk: concat(new Uint8Array([V2_TAG]), epk), iv: box.iv, ct: box.ct };
   }
-  async function openSealed(privateKey, sealed, aad) {
+  async function openSealed(privateKey, sealed, aad, opts) {
     try {
-      var pub = await subtle().importKey("raw", u8(sealed.epk), { name: "ECDH", namedCurve: "P-256" }, false, []);
+      var f = sealedFormat(sealed.epk), info = V1_INFO;
+      if (f.version === 2) {
+        var mine = opts && opts.publicJwk;
+        if (!mine) { var j = await subtle().exportKey("jwk", privateKey); mine = { x: j.x, y: j.y }; }
+        info = concat(V2_INFO, f.epk, await rawPublic(mine));
+      }
+      var pub = await subtle().importKey("raw", f.epk, { name: "ECDH", namedCurve: "P-256" }, false, []);
       var shared = await subtle().deriveBits({ name: "ECDH", public: pub }, privateKey, 256);
-      return await unlock(await sealKey(shared), { iv: sealed.iv, ct: sealed.ct }, aad);
+      return await unlock(await sealKey(shared, info), { iv: sealed.iv, ct: sealed.ct }, aad);
     } catch (e) { throw new CBLockError("Could not unlock this."); }
   }
 
@@ -151,6 +192,7 @@
   var api = { randomBytes: randomBytes, b64: b64, unb64: unb64, passphraseKey: passphraseKey, newKeyPair: newKeyPair,
     exportPrivate: exportPrivate, importPrivate: importPrivate, lock: lock, unlock: unlock, seal: seal, openSealed: openSealed,
     recoveryWords: recoveryWords, wordsToBytes: wordsToBytes, fingerprint: fingerprint, CBLockError: CBLockError,
-    newSigningPair: newSigningPair, importSigningPrivate: importSigningPrivate, sign: sign, verify: verify };
+    newSigningPair: newSigningPair, importSigningPrivate: importSigningPrivate, sign: sign, verify: verify,
+    sealedFormat: sealedFormat };
   if (typeof module === "object" && module.exports) module.exports = api; else root.CBCrypto = api;
 })(typeof globalThis !== "undefined" ? globalThis : this);

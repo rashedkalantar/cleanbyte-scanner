@@ -47,9 +47,20 @@ async function loadConfig(env, opts) {
     try { v.CB_GOOGLE_SA_KEY = await resolve(env.CB_GOOGLE_SA_KEY, opts.secrets); }
     catch (e) { throw configError("Could not read CB_GOOGLE_SA_KEY from Secret Manager."); }
   }
-  let signKey, sealKey, sa = null;
-  try { signKey = await C.importSigningPrivate(C.unb64(v.CB_SCANNER_SIGNING_KEY)); } catch (e) { throw configError("CB_SCANNER_SIGNING_KEY is not a valid signing key."); }
-  try { sealKey = await C.importPrivate(C.unb64(v.CB_SCANNER_SEAL_KEY)); } catch (e) { throw configError("CB_SCANNER_SEAL_KEY is not a valid seal key."); }
+  // CASA 7b (2026-12-07): the scanner never exports its private keys. Each is read once as extractable only to take
+  // its public half (fingerprint, sealed box v2), then imported again as non-extractable; only those copies are kept.
+  let signKey, sealKey, signPub, sealPublicJwk, sa = null;
+  const pubOf = async (k) => { const j = await globalThis.crypto.subtle.exportKey("jwk", k); return { kty: j.kty, crv: j.crv, x: j.x, y: j.y }; };
+  try {
+    const raw = C.unb64(v.CB_SCANNER_SIGNING_KEY);
+    signPub = await pubOf(await C.importSigningPrivate(raw));
+    signKey = await C.importSigningPrivate(raw, false);
+  } catch (e) { throw configError("CB_SCANNER_SIGNING_KEY is not a valid signing key."); }
+  try {
+    const raw = C.unb64(v.CB_SCANNER_SEAL_KEY);
+    sealPublicJwk = await pubOf(await C.importPrivate(raw));
+    sealKey = await C.importPrivate(raw, false);
+  } catch (e) { throw configError("CB_SCANNER_SEAL_KEY is not a valid seal key."); }
   if (v.CB_GOOGLE_SA_KEY) try {
     const raw = v.CB_GOOGLE_SA_KEY.trim();
     sa = JSON.parse(raw[0] === "{" ? raw : Buffer.from(raw, "base64").toString("utf8"));
@@ -57,10 +68,10 @@ async function loadConfig(env, opts) {
   } catch (e) { throw configError("CB_GOOGLE_SA_KEY is not a Google service account key (JSON)."); }
   // Shown in the first log line: the Admin compares it with CleanByte (People and roles) before approving this scanner.
   let signFpr = "";
-  try { const j = await globalThis.crypto.subtle.exportKey("jwk", signKey); signFpr = await C.fingerprint({ kty: j.kty, crv: j.crv, x: j.x, y: j.y }); }
+  try { signFpr = await C.fingerprint(signPub); }
   catch (e) { throw configError("CB_SCANNER_SIGNING_KEY is not a valid signing key."); }
   return {
-    signFpr, companyId: v.CB_COMPANY_ID, token: v.CB_SCANNER_TOKEN, signKey, sealKey, supabaseUrl: v.CB_SUPABASE_URL,
+    signFpr, companyId: v.CB_COMPANY_ID, token: v.CB_SCANNER_TOKEN, signKey, sealKey, sealPublicJwk, supabaseUrl: v.CB_SUPABASE_URL,
     publishableKey: v.CB_PUBLISHABLE_KEY, adminEmail: v.CB_ADMIN_EMAIL, adminFpr: v.CB_ADMIN_SIGN_FPR, saKey: sa,
     stateBucket: env.CB_STATE_BUCKET || "", stateDir: env.CB_STATE_DIR || "", rootFolder: env.CB_ROOT_FOLDER || "",
     serviceAccount: env.CB_SERVICE_ACCOUNT || ""

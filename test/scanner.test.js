@@ -291,3 +291,53 @@ test("scanner output reads back through the dashboard's deptscan.assemble", { sk
   assert.ok(!a.plans.some((p) => p.id === "dup"));
   assert.strictEqual(a.folder, "CleanByte test folder");
 });
+
+// Billing (task 4): a full run reports the data size once; a check run never does.
+test("full run reports usage once: summed bytes of all departments, 1 source", async () => {
+  const t = await setup();
+  await t.go("full");
+  assert.strictEqual(t.srv.usage.length, 1);
+  const u = t.srv.usage[0];
+  assert.strictEqual(u.sources, 1);
+  assert.ok(Number.isInteger(u.bytes) && u.bytes > 0);
+  const st = await loadState(t.store);
+  const sum = Object.values(st.files).reduce((a, f) => a + (+f.size || 0), 0);
+  assert.strictEqual(u.bytes, sum);
+  assert.strictEqual(u.token, "x".repeat(43));
+});
+
+test("check run does not report usage", async () => {
+  const t = await setup();
+  await t.go("full");
+  t.srv.usage.length = 0;
+  await t.go("check");
+  assert.strictEqual(t.srv.usage.length, 0);
+});
+
+test("a failed usage report does not fail the full run", async () => {
+  const t = await setup();
+  t.srv.usageFails = true;
+  const r = await t.go("full");
+  assert.strictEqual(r.mode, "full");
+  assert.ok(t.srv.usage.length >= 1);
+  assert.ok(t.logs.some((m) => /data size for billing/.test(m)));
+});
+
+test("a hanging usage report does not hold up the run past the timeout", async () => {
+  const t = await setup();
+  let asked = 0;
+  const sb = Object.assign({}, t.deps.supabase, { usage: () => { asked++; return new Promise(() => {}); } });
+  const started = Date.now();
+  const r = await t.go("full", { supabase: sb, usageTimeout: 50 });
+  assert.strictEqual(r.mode, "full");
+  assert.strictEqual(asked, 1);
+  assert.ok(Date.now() - started < 5000);
+  assert.ok(t.logs.some((m) => /no answer within/.test(m)));
+});
+
+test("a failing usage report is tried once only (no retries)", async () => {
+  const t = await setup();
+  t.srv.usageFails = true;
+  await t.go("full");
+  assert.strictEqual(t.srv.usage.length, 1);
+});

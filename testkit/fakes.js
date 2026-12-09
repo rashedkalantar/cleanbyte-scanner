@@ -41,7 +41,7 @@ async function envelope(w, o) {
 
 // A fake CleanByte server, used through fetch. Mirrors scanner_put's checks (newest key, version rule, sizes).
 function server(w) {
-  const s = { rows: {}, bodies: [], puts: [], map: null, keyCalls: 0, script: [], badKey: {} };
+  const s = { rows: {}, bodies: [], puts: [], usage: [], map: null, keyCalls: 0, script: [], badKey: {} };
   s.fetch = async (url, init) => {
     s.bodies.push(init.body);
     const body = JSON.parse(init.body), fn = url.split("/rpc/")[1];
@@ -66,6 +66,11 @@ function server(w) {
       }
       for (const it of items) s.rows[it.scope + "|" + it.name] = it;
       return reply(200, { ok: true, saved: items.length });
+    }
+    if (fn === "scanner_usage") {
+      s.usage.push({ token: body.p_token, bytes: body.p_bytes, sources: body.p_sources });
+      if (s.usageFails) return reply(500, {});
+      return reply(200, { ok: true });
     }
     return reply(404, {});
   };

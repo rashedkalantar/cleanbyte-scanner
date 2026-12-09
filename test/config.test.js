@@ -48,3 +48,18 @@ test("config: the keys bundle from the dashboard replaces the two key values; th
   await assert.rejects(loadConfig(bad), (x) => x.exitCode === 2 && /CB_SCANNER_KEYS/.test(x.message) && !x.message.includes("SECRETVALUE"));
   await assert.rejects(loadConfig(Object.assign({}, e, { CB_SCANNER_KEYS: "not json SECRETVALUE" })), (x) => x.exitCode === 2 && !x.message.includes("SECRETVALUE"));
 });
+
+test("config: CASA 7b: the scanner's private keys are kept non-extractable; a v2 sealed box opens with the seal public key", async () => {
+  const sign = await C.newSigningPair(), seal = await C.newKeyPair(), e = await env();
+  e.CB_SCANNER_SIGNING_KEY = C.b64(await C.exportPrivate(sign.privateKey)); e.CB_SCANNER_SEAL_KEY = C.b64(await C.exportPrivate(seal.privateKey));
+  const c = await loadConfig(e);
+  assert.strictEqual(c.signKey.extractable, false);
+  assert.strictEqual(c.sealKey.extractable, false);
+  assert.strictEqual(c.signFpr, await C.fingerprint(sign.publicJwk));
+  assert.deepStrictEqual(c.sealPublicJwk, seal.publicJwk);
+  const box = await C.seal(seal.publicJwk, new TextEncoder().encode("map"), new TextEncoder().encode("aad"));
+  const out = await C.openSealed(c.sealKey, box, new TextEncoder().encode("aad"), { publicJwk: c.sealPublicJwk });
+  assert.strictEqual(new TextDecoder().decode(out), "map");
+  const sig = await C.sign(c.signKey, new TextEncoder().encode("x"));
+  assert.ok(await C.verify(sign.publicJwk, new TextEncoder().encode("x"), sig));
+});

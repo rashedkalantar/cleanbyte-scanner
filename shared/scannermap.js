@@ -99,17 +99,22 @@
     var sig = await C.sign(admin.privateKey, signedBytes(d));
     var signJwk = { kty: admin.signJwk.kty, crv: admin.signJwk.crv, x: admin.signJwk.x, y: admin.signJwk.y };
     var inner = TE.encode(JSON.stringify({ doc: d, sig: C.b64(sig), signJwk: signJwk }));
-    var box = await C.seal(scannerSealJwk, inner, sealAad(d.companyId));
+    // Sealed as v1 (cbcrypto CASA 7a) on purpose: cloud scanners already running were built before sealed box v2 and
+    // could not open a v2 map. Switch to v2 (drop {version: 1}) once every scanner runs the 2026-12-07 shared code.
+    var box = await C.seal(scannerSealJwk, inner, sealAad(d.companyId), { version: MAP_SEAL_VERSION });
     return { v: 1, epk: C.b64(box.epk), iv: C.b64(box.iv), ct: C.b64(box.ct) };
   }
 
-  // opts = {companyId, adminFingerprint, minCounter}. Returns the checked doc. Throws CBLockError (plain English).
+  var MAP_SEAL_VERSION = 1;
+  // opts = {companyId, adminFingerprint, minCounter, sealPublicJwk?}. Returns the checked doc. Throws CBLockError
+  // (plain English). sealPublicJwk: the scanner's own public seal key, needed to open a v2 sealed map with a
+  // non-extractable private key (cbcrypto openSealed).
   async function openOwnerMap(envelope, sealPrivateKey, opts) {
     opts = opts || {};
     if (!envelope || envelope.v !== 1 || typeof envelope.ct !== "string") throw fail("There is no scanner map yet. Ask an Admin to set up the scanner map.");
     var inner;
     try {
-      var bytes = await C.openSealed(sealPrivateKey, { epk: C.unb64(envelope.epk), iv: C.unb64(envelope.iv), ct: C.unb64(envelope.ct) }, sealAad(opts.companyId));
+      var bytes = await C.openSealed(sealPrivateKey, { epk: C.unb64(envelope.epk), iv: C.unb64(envelope.iv), ct: C.unb64(envelope.ct) }, sealAad(opts.companyId), opts.sealPublicJwk ? { publicJwk: opts.sealPublicJwk } : undefined);
       inner = JSON.parse(TD.decode(bytes));
     } catch (e) { throw fail("The scanner map could not be opened with this scanner's key."); }
     if (!inner || !inner.doc || typeof inner.sig !== "string" || !inner.signJwk) throw fail("The scanner map is not signed.");
