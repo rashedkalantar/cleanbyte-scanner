@@ -81,6 +81,10 @@ another run still working simply does nothing. For large domains set `NODE_OPTIO
 | `CB_ADMIN_SIGN_FPR` | The fingerprint of the CleanByte Admin's signing key (shown in CleanByte, People and roles) | no |
 | `CB_STATE_BUCKET` | The Cloud Storage bucket for the scanner's state | no |
 | `CB_ROOT_FOLDER` | Optional. Only scan this one folder in the admin's Drive (used for tests) | no |
+| `CB_SOURCES` | Optional. Which storage to check: `google` (default), `dropbox`, or `google,dropbox` | no |
+| `CB_DROPBOX_TOKEN` | Needed when `CB_SOURCES` includes `dropbox`: the Dropbox key shown once on the CleanByte setup page | **yes** |
+| `CB_DROPBOX_APP_KEY` | Optional. CleanByte's public Dropbox app key (default `qnbnigdw7zmdijx`) | no |
+| `CB_DROPBOX_ROOT` | Optional. Only scan this Dropbox folder, starting with `/` (for example `/CleanByte test folder`); empty = the whole Dropbox | no |
 
 Secrets can be passed as environment variables from Secret Manager (recommended in Cloud Run), or as
 `sm://projects/<project>/secrets/<name>/versions/latest`, which the scanner reads itself. Secret values are never
@@ -140,6 +144,38 @@ Get the code first: `git clone https://github.com/rashedkalantar/cleanbyte-scann
 
 The scanner calls CleanByte at most 55 times in any 10 minutes (CleanByte allows 60) and waits by itself when needed.
 
+## Dropbox (optional)
+
+The scanner can also check **one Dropbox account**, every 5 minutes like Google Drive. It uses only Dropbox's
+read-only permissions `account_info.read files.metadata.read sharing.read`: it reads file properties (name, folder,
+size, dates and Dropbox's content fingerprint) and shared links, **never what is inside files**, and cannot change,
+move or delete anything. Results are locked and sent exactly like Google's (`scan-dropbox/...`), and its working state
+is kept in the same bucket under `dropbox/`.
+
+1. In CleanByte, on the scanner setup page, an Admin presses **Connect Dropbox for the scanner** and signs in to the
+   Dropbox account. The page shows the Dropbox key (a long-lasting, read-only key) **once**; CleanByte never stores it
+   and never receives it.
+2. Store it as a secret straight from the clipboard, in your own PowerShell on the same computer (Google's `gcloud`
+   tool installed and signed in with `gcloud auth login`): copy the command, paste it, do not press Enter yet, press
+   Copy next to the key, then press Enter:
+   `Get-Clipboard | gcloud secrets create cb-dropbox-token --data-file=- --project <project>`
+   Then copy something else, so the key does not stay on the clipboard, and delete it from Windows clipboard history
+   (Win+V) if that is on. Press Done on the setup page only after this worked.
+3. In Cloud Shell, let the scanner read it (this secret only):
+   `gcloud secrets add-iam-policy-binding cb-dropbox-token --project <project> --member serviceAccount:cleanbyte-scanner@<project>.iam.gserviceaccount.com --role roles/secretmanager.secretAccessor`
+4. In Cloud Shell (bash keeps the quoting below intact), turn Dropbox on in **both** jobs (the `^;^` tells gcloud to split the values at `;`, because `CB_SOURCES` holds a
+   comma):
+   `gcloud run jobs update <job> --project <project> --region <region> --update-env-vars "^;^CB_SOURCES=google,dropbox;CB_DROPBOX_ROOT=/CleanByte test folder" --update-secrets CB_DROPBOX_TOKEN=cb-dropbox-token:latest`
+   Leave out `;CB_DROPBOX_ROOT=...` to check the whole Dropbox.
+5. Run the full job once by hand: checks wait for the first full pass, for Dropbox as for Google.
+
+Each run checks Google first, then Dropbox. If one fails, the other still runs and the run ends with the first
+failure's exit code (Dropbox problems, such as a key Dropbox no longer accepts, use exit code 3). To stop checking
+Dropbox: set `CB_SOURCES=google` on both jobs, delete the secret `cb-dropbox-token`, and remove CleanByte from the
+Dropbox account's connected apps (Dropbox settings > Connected apps), which also ends the key. Do the same for an old
+connection when you connect Dropbox again to make a new key. Removing it also signs out the dashboard's own Dropbox
+connection (it is the same Dropbox app); connect Dropbox again in the dashboard afterwards.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -147,7 +183,7 @@ The scanner calls CleanByte at most 55 times in any 10 minutes (CleanByte allows
 | 0 | Done, or nothing to do (another run was still working, or a check is waiting for the first or next full pass) |
 | 1 | Unexpected problem (see the log) |
 | 2 | Setup problem (a missing or malformed setup value) |
-| 3 | Google problem (delegation, scopes, API turned off, folder not found) |
+| 3 | Google or Dropbox problem (delegation, scopes, API turned off, folder not found, Dropbox key refused) |
 | 4 | CleanByte refused (token revoked, scanner map not valid, a write refused). Nothing new was saved. |
 | 5 | Stopped part-way because another run took over (its lease had expired, for example after a very long pause). Nothing was saved; the next run catches up. If it happens often, give the jobs more memory or CPU. |
 

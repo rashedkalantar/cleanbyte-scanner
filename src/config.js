@@ -19,6 +19,16 @@ async function resolve(value, secrets) {
   return v.payload.data.toString("utf8").trim();
 }
 
+// CB_SOURCES: "google" (default), "dropbox" or "google,dropbox". Always returned in the fixed order google, dropbox, no duplicates.
+const SOURCES = ["google", "dropbox"];
+function parseSources(raw) {
+  if (raw === undefined || raw === "") return ["google"];
+  const asked = String(raw).split(",").map((x) => x.trim().toLowerCase()).filter(Boolean);
+  if (!asked.length || asked.some((x) => SOURCES.indexOf(x) < 0))
+    throw configError("CB_SOURCES must be google, dropbox or google,dropbox.");
+  return SOURCES.filter((x) => asked.indexOf(x) >= 0);
+}
+
 async function loadConfig(env, opts) {
   opts = opts || {};
   const bundled = !!env.CB_SCANNER_KEYS;
@@ -26,6 +36,11 @@ async function loadConfig(env, opts) {
   const missing = need.filter((k) => !env[k]);
   if (!env.CB_STATE_BUCKET && !env.CB_STATE_DIR) missing.push("CB_STATE_BUCKET");
   if (missing.length) throw configError("Missing setup values: " + missing.join(", ") + ".");
+  const sources = parseSources(env.CB_SOURCES);
+  const dropbox = sources.indexOf("dropbox") >= 0;
+  if (dropbox && !env.CB_DROPBOX_TOKEN) throw configError("Missing setup values: CB_DROPBOX_TOKEN (needed because CB_SOURCES includes dropbox).");
+  const dropboxRoot = env.CB_DROPBOX_ROOT || "";
+  if (dropbox && dropboxRoot && dropboxRoot[0] !== "/") throw configError("CB_DROPBOX_ROOT must be empty (the whole Dropbox) or start with / (for example /CleanByte test folder).");
   const v = {};
   for (const k of need) {
     try { v[k] = await resolve(env[k], opts.secrets); }
@@ -46,6 +61,12 @@ async function loadConfig(env, opts) {
   if (env.CB_GOOGLE_SA_KEY) {
     try { v.CB_GOOGLE_SA_KEY = await resolve(env.CB_GOOGLE_SA_KEY, opts.secrets); }
     catch (e) { throw configError("Could not read CB_GOOGLE_SA_KEY from Secret Manager."); }
+  }
+  let dropboxToken = "";
+  if (dropbox) {
+    try { dropboxToken = String(await resolve(env.CB_DROPBOX_TOKEN, opts.secrets)).trim(); }
+    catch (e) { throw configError("Could not read CB_DROPBOX_TOKEN from Secret Manager."); }
+    if (!dropboxToken) throw configError("CB_DROPBOX_TOKEN is empty.");
   }
   // CASA 7b (2026-12-07): the scanner never exports its private keys. Each is read once as extractable only to take
   // its public half (fingerprint, sealed box v2), then imported again as non-extractable; only those copies are kept.
@@ -74,7 +95,8 @@ async function loadConfig(env, opts) {
     signFpr, companyId: v.CB_COMPANY_ID, token: v.CB_SCANNER_TOKEN, signKey, sealKey, sealPublicJwk, supabaseUrl: v.CB_SUPABASE_URL,
     publishableKey: v.CB_PUBLISHABLE_KEY, adminEmail: v.CB_ADMIN_EMAIL, adminFpr: v.CB_ADMIN_SIGN_FPR, saKey: sa,
     stateBucket: env.CB_STATE_BUCKET || "", stateDir: env.CB_STATE_DIR || "", rootFolder: env.CB_ROOT_FOLDER || "",
-    serviceAccount: env.CB_SERVICE_ACCOUNT || ""
+    serviceAccount: env.CB_SERVICE_ACCOUNT || "", sources, dropboxToken,
+    dropboxAppKey: env.CB_DROPBOX_APP_KEY || "qnbnigdw7zmdijx", dropboxRoot: dropbox ? dropboxRoot : ""
   };
 }
 

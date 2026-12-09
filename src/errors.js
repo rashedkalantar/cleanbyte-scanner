@@ -6,4 +6,5 @@ class ScannerError extends Error {
 const configError = (m) => new ScannerError(2, m);
 const googleError = (m) => new ScannerError(3, m);
 const serverError = (m) => new ScannerError(4, m);
-module.exports = { ScannerError, configError, googleError, serverError };
+const dropboxError = (m) => new ScannerError(3, m);
+module.exports = { ScannerError, configError, googleError, dropboxError, serverError };

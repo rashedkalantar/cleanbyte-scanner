@@ -101,4 +101,17 @@ function bucketStore(bucketName, storage) {
   };
 }
 
-module.exports = { memoryStore, folderStore, bucketStore };
+// The same store with every object name under a prefix (Dropbox state: "dropbox/state/meta.json" and so on). Lease and
+// ledger are never read through it: they stay shared and unprefixed.
+function prefixStore(store, prefix) {
+  const n = (name) => prefix + name;
+  return {
+    get: (name) => store.get(n(name)),
+    put: (name, value) => store.put(n(name), value),
+    del: (name) => store.del(n(name)),
+    getGen: (name) => store.getGen(n(name)),
+    putIf: (name, value, gen) => store.putIf(n(name), value, gen)
+  };
+}
+
+module.exports = { memoryStore, folderStore, bucketStore, prefixStore };

@@ -444,14 +444,16 @@
   // May this signer write this item? (task 1 fix I1; mirrors private.can_write_scope.) who = {role, depts, scopes?}:
   // person:<id> only that person; company only admins; dept:<id> admins or that department's head.
   // who.scopes = "dept:*" (part 2, Task 4): a cloud scanner (guard.js scannerSigners). It may write only what
-  // public.scanner_put accepts: "scan-google/<dept scope>/<b:bits or meta>" in that department scope and the one company
-  // item "scan-status-google". Its rule wins over any role. who.scopes as a list: exactly those department scopes.
+  // public.scanner_put accepts: "scan-<source>/<dept scope>/<b:bits or meta>" in that department scope and the one company
+  // item "scan-status-<source>", where <source> is google or dropbox. Its rule wins over any role. who.scopes as a list: exactly those department scopes.
   var SCAN_CHUNK = /^(b:[01]{0,32}|meta)$/, SCAN_DEPT = /^dept:[a-z0-9_-]{1,64}$/;
   function scannerMayWrite(scope, name) {
     if (typeof name !== "string") return false;
-    if (scope === "company") return name === "scan-status-google";
+    if (scope === "company") return name === "scan-status-google" || name === "scan-status-dropbox";
     if (!SCAN_DEPT.test(scope)) return false;
-    var pre = "scan-google/" + scope + "/";
+    var src = name.indexOf("scan-google/") === 0 ? "google" : name.indexOf("scan-dropbox/") === 0 ? "dropbox" : "";
+    if (!src) return false;
+    var pre = "scan-" + src + "/" + scope + "/";
     return name.indexOf(pre) === 0 && SCAN_CHUNK.test(name.slice(pre.length));
   }
   function mayWrite(who, signerId, scope, name) {

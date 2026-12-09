@@ -138,8 +138,32 @@ function google(o) {
   });
 }
 
+// A fake Dropbox with the same methods as src/dropbox.js (Drive-shaped entries; folder ids are lower-case paths).
+// pending: [changes] returned by the next changes() call; expired: next changes() throws like a Dropbox reset.
+function dropbox(o) {
+  const FOLDER = "application/vnd.google-apps.folder";
+  const d = { files: [], folders: [], email: "boss@co.example", pending: [], cursor: 0, expired: false, calls: [], fail: {} };
+  Object.assign(d, o || {});
+  const copy = (l) => l.map((x) => Object.assign({}, x));
+  const maybeFail = (key) => { if (d.fail[key]) throw Object.assign(new Error("Dropbox error"), d.fail[key]); };
+  return Object.assign(d, {
+    async users() { d.calls.push("users"); maybeFail("users"); return [{ email: d.email, suspended: false, deleted: false }]; },
+    async findRoot(path) { d.calls.push("findRoot"); maybeFail("findRoot"); if (path === "") return { root: { id: "dropbox-root", name: "Dropbox" }, sameName: 1 }; return d.rootFolder ? { root: d.rootFolder, sameName: 1 } : null; },
+    async listTree() { d.calls.push("listTree"); maybeFail("listTree"); return { folders: copy(d.folders), files: copy(d.files) }; },
+    async startPageToken() { d.calls.push("start"); maybeFail("start"); d.cursor++; return "dbx#" + d.cursor; },
+    async changes(who, cursor) {
+      d.calls.push("changes:" + cursor); maybeFail("changes");
+      if (d.expired) { const e = new Error("expired"); e.expiredToken = true; throw e; }
+      const out = d.pending; d.pending = []; d.cursor++;
+      return { changes: out, newStartPageToken: "dbx#" + d.cursor };
+    },
+    async sharedLinkIds() { d.calls.push("sharedLinkIds"); return new Set(); },
+    FOLDER
+  });
+}
+
 function config(w) {
   return { companyId: CO, token: "x".repeat(43), signKey: w.sign.privateKey, sealKey: w.seal.privateKey, adminFpr: w.adminFpr, rootFolder: "CleanByte test folder", adminEmail: "admin@co.example" };
 }
 
-module.exports = { world, rotate, newest, mapDoc, envelope, server, openRow, google, config, driveFiles, f, GROUPS, CO, SCANNER };
+module.exports = { world, rotate, newest, mapDoc, envelope, server, openRow, google, dropbox, config, driveFiles, f, GROUPS, CO, SCANNER };

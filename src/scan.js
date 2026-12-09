@@ -1,5 +1,8 @@
-// One scanner run: read Google Drive file properties, work out findings with the shared scan model, lock and sign the
-// results per department, and send only locked items to the CleanByte server.
+// One scanner run: read Google Drive (and, when CB_SOURCES includes it, Dropbox) file properties, work out findings
+// with the shared scan model, lock and sign the results per department, and send only locked items to the CleanByte
+// server. Sources run in the order google, dropbox; Dropbox is one account in one root folder (CB_DROPBOX_ROOT, empty =
+// the whole Dropbox), placed in a department by the map like any owner email, with its state under "dropbox/" and its
+// items named scan-dropbox/<dept scope>/<chunk> and scan-status-dropbox. What follows describes Google.
 //
 //   full   daily: lists the files each active person owns (read as that person) plus shared drives (read as the
 //          admin: the drives listed in the map, or with no list every shared drive the admin account is a member of);
@@ -33,17 +36,24 @@ const C = require("../shared/cbcrypto.js");
 const K = require("../shared/keyring.js");
 const S = require("../shared/scanmodel.js");
 const M = require("../shared/scannermap.js");
-const { ScannerError, googleError, serverError } = require("./errors");
+const { ScannerError, googleError, dropboxError, serverError } = require("./errors");
 const { batches, LIMITS } = require("./supabase");
 const { loadState, saveState } = require("./statefiles");
 const leases = require("./lease");
 
 const FOLDER = "application/vnd.google-apps.folder";
-const KEEP = ["id", "name", "mimeType", "size", "md5Checksum", "createdTime", "modifiedTime", "viewedByMeTime", "owners", "driveId", "shared", "permissions", "webViewLink", "parents"];
+// dp (Dropbox display path) and rev (Dropbox revision) are kept for the dashboard's Dropbox undo; Google files have neither.
+const KEEP = ["id", "name", "mimeType", "size", "md5Checksum", "createdTime", "modifiedTime", "viewedByMeTime", "owners", "driveId", "shared", "permissions", "webViewLink", "parents", "dp", "rev"];
 const NOT_APPROVED = "New key not yet approved; ask an Admin to refresh the scanner map";
 
 function hashOf(text) { return nodeCrypto.createHash("sha256").update(text).digest("hex"); }
-function scopeOfName(name) { const m = /^scan-google\/(dept:[^/]+)\/[^/]+$/.exec(name); return m ? m[1] : name === "scan-status-google" ? "company" : null; }
+// The scope of one of this source's item names (null for any other source's or any other item).
+function scopeOfName(name, source) {
+  const src = source || "google";
+  const m = /^scan-(google|dropbox)\/(dept:[^/]+)\/[^/]+$/.exec(name);
+  if (m) return m[1] === src ? m[2] : null;
+  return name === "scan-status-" + src ? "company" : null;
+}
 
 function slimFile(f, path) {
   const o = {};
@@ -312,55 +322,190 @@ async function run(deps, opts) {
   }
 }
 
+// The saved state, the item names and the words of each source. Google's are exactly as before Dropbox came.
+const WORD = { google: "Google", dropbox: "Dropbox" };
+function rootNameOf(config, name) { return name === "dropbox" ? (config.dropboxRoot || "") : (config.rootFolder || ""); }
+function waitForFull(log, why) {
+  log(why + " This check does nothing; the daily full pass (the full job) builds the state, and checks resume after it.");
+  return { mode: "check", waiting: "full", files: 0, sent: 0, withheld: [] };
+}
+
+// deps.sources: [{name: "google" | "dropbox", reader, store}] in the order google, dropbox (main.js). Without it the
+// run is Google only, with deps.google and deps.store (as before). Keys, the Admin-signed map and its approval are read
+// once per run; each source then reads, builds, sends and saves its own state. With several sources a source that fails
+// is logged to the error log (deps.logError: stderr in main.js; its plain message) and the others still run; the summary carries the first failure's exit code. With one
+// source its failure stops the run as before. Usage (billing) is reported once at the end, for the sources that finished.
 async function runInner(deps, opts, ledger, saveLedger, lease) {
-  const { config, google, supabase, store } = deps;
+  const { config, supabase } = deps;
+  const sources = deps.sources || [{ name: "google", reader: deps.google, store: deps.store }];
   const log = deps.log || (() => {}), now = deps.now || Date.now, limits = Object.assign({}, LIMITS, deps.limits || {});
   const t0 = now();
-  const prev = await loadState(store);
-  const rootName = config.rootFolder || "";
-  config.adminEmail = String(config.adminEmail || "").toLowerCase();
-  const waitForFull = (why) => {
-    log(why + " This check does nothing; the daily full pass (the full job) builds the state, and checks resume after it.");
-    return { mode: "check", waiting: "full", files: 0, sent: 0, withheld: [] };
-  };
-  if (opts && opts.mode !== "full" && (!prev || !prev.tokens || prev.rootName !== rootName)) {
-    return waitForFull("No saved state from a full pass for this setup yet (or it could not be read).");
-  }
-
-  // 1. Keys, current item versions and the Admin-signed map.
-  let keys = await supabase.keys();
-  if (!keys || keys.company_id !== config.companyId) throw serverError("The CleanByte server answered for a different company than this scanner's setup (CB_COMPANY_ID).");
-  if (typeof keys.scanner_id !== "string" || !keys.scanner_id) throw serverError("The CleanByte server did not say which scanner this is.");
-  let doc;
-  try { doc = await M.openOwnerMap(keys.owner_map, config.sealKey, { companyId: config.companyId, adminFingerprint: config.adminFpr, minCounter: ledger.counter || 0, sealPublicJwk: config.sealPublicJwk }); }
-  catch (e) { throw serverError(e.message); }
-  if (doc.counter > (ledger.counter || 0)) { ledger.counter = doc.counter; await saveLedger(); }
-  const { approved, notes } = await approveKeys(keys, doc, config.companyId);
-  const signer = { id: keys.scanner_id, privateKey: config.signKey };
-  let serverVer = Object.assign({}, keys.versions || {});
-
-  // 2. Google: the directory, then a full pass or the changes since the last run.
-  const users = await google_("reading the user directory", () => google.users());
-  const left = new Set(doc.left.map((e) => String(e).toLowerCase())), suspended = new Set();
-  const active = [];
-  for (const u of users) {
-    if (u.suspended || u.deleted) { left.add(u.email); if (u.suspended) suspended.add(u.email); }
-    else if (u.email && active.indexOf(u.email) < 0) active.push(u.email);
-  }
-  active.sort();
-  // Shared drives: the ones the map lists, or with no list every shared drive the admin account is a member of (null).
-  const people = { active, suspended, drives: Array.isArray(doc.sharedDriveIds) ? new Set(doc.sharedDriveIds) : null };
-  const ctx = { admin: config.adminEmail, skipped: new Set(), touch: () => lease.touch(), sleep: deps.sleep || ((ms) => new Promise((r) => setTimeout(r, ms))) };
   const mode = opts && opts.mode === "full" ? "full" : "check";
-  let read;
-  if (mode === "check") {
-    try { read = await readChanges(google, config, people, prev, log, ctx); }
-    catch (e) {
-      if (!e.expiredToken) throw e;
-      return waitForFull("The Drive changes token of the admin account expired.");
+  config.adminEmail = String(config.adminEmail || "").toLowerCase();
+  const results = {}, passes = [];
+  for (const src of sources) {
+    const prev = await loadState(src.store), rootName = rootNameOf(config, src.name);
+    if (mode !== "full" && (!prev || !prev.tokens || prev.rootName !== rootName)) {
+      results[src.name] = waitForFull(log, src.name === "google" ? "No saved state from a full pass for this setup yet (or it could not be read)."
+        : "No saved Dropbox state from a full pass for this setup yet (or it could not be read).");
+      continue;
     }
-  } else read = await readFull(google, config, people, prev, log, ctx);
-  if (ctx.skipped.size) log(ctx.skipped.size + " person(s) skipped: Google refused to read their Drive (for example no Drive licence). Their files stay as last seen.");
+    passes.push({ src, prev, rootName });
+  }
+
+  if (passes.length) {
+    // 1. Keys, current item versions and the Admin-signed map (once for every source).
+    const keys = await supabase.keys();
+    if (!keys || keys.company_id !== config.companyId) throw serverError("The CleanByte server answered for a different company than this scanner's setup (CB_COMPANY_ID).");
+    if (typeof keys.scanner_id !== "string" || !keys.scanner_id) throw serverError("The CleanByte server did not say which scanner this is.");
+    let doc;
+    try { doc = await M.openOwnerMap(keys.owner_map, config.sealKey, { companyId: config.companyId, adminFingerprint: config.adminFpr, minCounter: ledger.counter || 0, sealPublicJwk: config.sealPublicJwk }); }
+    catch (e) { throw serverError(e.message); }
+    if (doc.counter > (ledger.counter || 0)) { ledger.counter = doc.counter; await saveLedger(); }
+    const { approved, notes } = await approveKeys(keys, doc, config.companyId);
+    const sh = { doc, approved, notes, signer: { id: keys.scanner_id, privateKey: config.signKey }, serverVer: Object.assign({}, keys.versions || {}) };
+    for (const p of passes) {
+      try { results[p.src.name] = await sourcePass(deps, sh, p, { mode, t0, lease, limits, log, now }); }
+      catch (e) {
+        if (e instanceof leases.LeaseLost || sources.length === 1) throw e;
+        (deps.logError || log)(WORD[p.src.name] + " part stopped: " + (e && e.message ? e.message : "unknown problem") + " The other sources still ran.");
+        results[p.src.name] = { failed: true, exitCode: e instanceof ScannerError ? e.exitCode : 1 };
+      }
+    }
+  }
+
+  // 7. Billing (2026-12-07): after a full run only, report the total size of every file seen (all departments and all
+  // sources that finished, together) and how many sources that is. Numbers only. One single attempt, raced against a
+  // timeout (default 10 s): a failure or a hang is logged and never fails or holds up the run. It stays here, while the
+  // lease is held, so the call is counted in this run's pacing ledger; the bound keeps it far inside the lease time.
+  const done = sources.map((s) => results[s.name]).filter((r) => r && !r.failed && typeof r.bytes === "number");
+  if (mode === "full" && done.length && typeof supabase.usage === "function") {
+    const total = done.reduce((a, r) => a + r.bytes, 0);
+    const limitMs = deps.usageTimeout || 10000;
+    let timer = null;
+    const timeout = new Promise((resolve) => { timer = setTimeout(() => resolve("timeout"), limitMs); });
+    try {
+      const r = await Promise.race([Promise.resolve().then(() => supabase.usage(total, done.length)), timeout]);
+      if (r === "timeout") log("The data size for billing got no answer within " + Math.round(limitMs / 1000) + " s; the next full run reports it again.");
+      else if (!r || r.ok !== true) log("The data size for billing was not accepted (" + ((r && r.error) || "no answer") + "); the next full run reports it again.");
+    } catch (e) { log("The data size for billing could not be sent (" + (e && e.message ? e.message : String(e)) + "); the next full run reports it again."); }
+    finally { clearTimeout(timer); }
+  }
+  for (const k of Object.keys(results)) delete results[k].bytes;
+  if (sources.length === 1) return results[sources[0].name];
+  const ok = sources.map((s) => results[s.name]).filter((r) => !r.failed);
+  const failed = sources.filter((s) => results[s.name].failed);
+  const summary = { mode, files: ok.reduce((a, r) => a + (r.files || 0), 0), sent: ok.reduce((a, r) => a + (r.sent || 0), 0),
+    withheld: Array.from(new Set([].concat(...ok.map((r) => r.withheld || [])))).sort(), sources: results, failed: failed.map((s) => s.name) };
+  if (failed.length) summary.exitCode = results[failed[0].name].exitCode;
+  return summary;
+}
+
+// Dropbox calls: Dropbox's own errors (already plain, never with the token) and an expired cursor pass through; anything
+// else becomes a plain Dropbox error (exit 3).
+async function dropbox_(what, fn) {
+  try { return await fn(); }
+  catch (e) {
+    if (e instanceof ScannerError || e.expiredToken) throw e;
+    throw dropboxError("Dropbox refused or failed while " + what + (e.code ? " (" + e.code + ")" : "") + ".");
+  }
+}
+
+// Dropbox, always one root folder (CB_DROPBOX_ROOT, empty = the whole Dropbox) of one account. The cursor is taken
+// before the listing, so nothing changed during the listing is missed.
+async function readFullDropbox(dbx, config, log) {
+  const tokens = { account: await dropbox_("starting the changes list", () => dbx.startPageToken()) };
+  const r = await dropbox_("finding the scan folder", () => dbx.findRoot(config.dropboxRoot || ""));
+  if (!r) throw dropboxError("The Dropbox folder named in CB_DROPBOX_ROOT was not found (or is not a folder).");
+  const root = r.root, folders = {}, files = {};
+  const tree = await dropbox_("listing the Dropbox folder", () => dbx.listTree(root.id));
+  tree.folders.forEach((f) => { folders[f.id] = folderRec(f); });
+  for (const f of tree.files) { const p = pathOf(f.parents, "", folders, root); if (p !== null) files[f.id] = slimFile(f, p); }
+  const nFolders = Object.keys(folders).length + 1;
+  log("Dropbox full pass: " + Object.keys(files).length + " files in " + nFolders + " folders.");
+  return { tokens, root, sameName: r.sameName, folders, files, nFolders };
+}
+
+// Dropbox reports a delete by path only (path_lower), while the state keeps files by Dropbox id: a path -> id index
+// (from each file's dp) finds the file; a deleted folder removes every folder and file under that path.
+async function readChangesDropbox(dbx, prev, log) {
+  const root = prev.root, folders = Object.assign({}, prev.folders), files = Object.assign({}, prev.files);
+  const res = await dropbox_("reading the changes list", () => dbx.changes("account", prev.tokens.account));
+  const lower = (f) => String((f && f.dp) || "").toLowerCase();
+  const under = (p, rp) => p === rp || p.indexOf(rp + "/") === 0;
+  const byPath = new Map();
+  for (const id of Object.keys(files)) if (files[id].dp) byPath.set(lower(files[id]), id);
+  const upserts = new Map();
+  let n = 0;
+  for (const c of res.changes) {
+    n++;
+    if (c.removed || !c.file) {
+      if (c.removedPath) {
+        const rp = String(c.removedPath).toLowerCase(), id = byPath.get(rp);
+        if (id && !folders[rp]) delete files[id];
+        else {
+          for (const fid of Object.keys(folders)) if (under(fid, rp)) delete folders[fid];
+          for (const fid of Object.keys(files)) if (under(lower(files[fid]), rp)) delete files[fid];
+        }
+        for (const [uid, f] of upserts) if (under(lower(f), rp)) upserts.delete(uid);
+      } else if (c.fileId) { delete folders[c.fileId]; delete files[c.fileId]; upserts.delete(c.fileId); }
+    } else if (c.file.mimeType === FOLDER) folders[c.file.id] = folderRec(c.file);
+    else upserts.set(c.file.id, c.file);
+  }
+  finishPaths(folders, files, root);
+  for (const f of upserts.values()) {
+    const p = pathOf(f.parents, "", folders, root);
+    if (p === null) delete files[f.id]; else files[f.id] = slimFile(f, p);
+  }
+  log("Dropbox check: " + n + " changes from Dropbox.");
+  return { tokens: { account: res.newStartPageToken }, root, sameName: prev.sameName, folders, files, nFolders: Object.keys(folders).length + 1 };
+}
+
+// One source: read, build with the shared scan model, lock, sign, send and save its state. Returns the summary plus
+// bytes (all its files together) for the usage report.
+async function sourcePass(deps, sh, p, o) {
+  const { config, supabase } = deps;
+  const { mode, t0, lease, limits, log, now } = o;
+  const src = p.src.name, reader = p.src.reader, store = p.src.store, prev = p.prev, rootName = p.rootName;
+  const { doc, approved, notes, signer } = sh;
+  const prefix = "scan-" + src + "/", statusName = "scan-status-" + src;
+  const scopeOf = (name) => scopeOfName(name, src);
+  const left = new Set(doc.left.map((e) => String(e).toLowerCase()));
+
+  // 2. Read: a full pass or the changes since the last run.
+  let read;
+  if (src === "google") {
+    const google = reader;
+    const users = await google_("reading the user directory", () => google.users());
+    const suspended = new Set();
+    const active = [];
+    for (const u of users) {
+      if (u.suspended || u.deleted) { left.add(u.email); if (u.suspended) suspended.add(u.email); }
+      else if (u.email && active.indexOf(u.email) < 0) active.push(u.email);
+    }
+    active.sort();
+    // Shared drives: the ones the map lists, or with no list every shared drive the admin account is a member of (null).
+    const people = { active, suspended, drives: Array.isArray(doc.sharedDriveIds) ? new Set(doc.sharedDriveIds) : null };
+    const ctx = { admin: config.adminEmail, skipped: new Set(), touch: () => lease.touch(), sleep: deps.sleep || ((ms) => new Promise((r) => setTimeout(r, ms))) };
+    if (mode === "check") {
+      try { read = await readChanges(google, config, people, prev, log, ctx); }
+      catch (e) {
+        if (!e.expiredToken) throw e;
+        return waitForFull(log, "The Drive changes token of the admin account expired.");
+      }
+    } else read = await readFull(google, config, people, prev, log, ctx);
+    if (ctx.skipped.size) log(ctx.skipped.size + " person(s) skipped: Google refused to read their Drive (for example no Drive licence). Their files stay as last seen.");
+  } else {
+    // Dropbox: one account, placed in a department by the map like any owner email.
+    if (mode === "check") {
+      try { read = await readChangesDropbox(reader, prev, log); }
+      catch (e) {
+        if (!e.expiredToken) throw e;
+        return waitForFull(log, "The Dropbox changes cursor expired (Dropbox asked to start again).");
+      }
+    } else read = await readFullDropbox(reader, config, log);
+    await lease.touch();
+  }
 
   // 3. The shared scan model (always a fresh map object).
   const map = M.scanMap(doc); map.left = Array.from(left).sort();
@@ -370,7 +515,7 @@ async function runInner(deps, opts, ledger, saveLedger, lease) {
   // Records (part 3): confirmed folders and keeping periods from a v2 map; a v1 map gives the guesses and default
   // periods. Each file uses the map of its own department, exactly as the dashboard does.
   const records = Object.assign(M.recordsOpts(doc), { groupOf: (f) => S.groupFor(f, map) });
-  const st = S.build(fileList, map, { root: { name: rootName || "Google Drive" }, nFolders: read.nFolders, ms, sameName: read.sameName, now: t0, records }, sameRoot ? prev.leaves : undefined);
+  const st = S.build(fileList, map, { root: { name: rootName || (src === "google" ? "Google Drive" : "Dropbox") }, nFolders: read.nFolders, ms, sameName: read.sameName, now: t0, records }, sameRoot ? prev.leaves : undefined);
 
   // 4. What to send: items whose content changed (times excluded), items of groups whose key changed, removals.
   const pHashes = (prev && prev.hashes) || {}, pKeyVer = (prev && prev.keyVer) || {};
@@ -386,26 +531,27 @@ async function runInner(deps, opts, ledger, saveLedger, lease) {
         return out;
       });
       c.findings.forEach((x) => findingKeys.push(x.cat + "|" + x.id));
-      const name = "scan-google/" + g + "/" + c.n, text = JSON.stringify({ v: 1, files: recs, findings: c.findings });
+      const name = prefix + g + "/" + c.n, text = JSON.stringify({ v: 1, files: recs, findings: c.findings });
       want.push({ scope: g, name, text, h: hashOf(text) });
     }
     // The meta chunk: compared without its time fields (when, ms), so a check with no change rewrites nothing.
     const core = { folder: rootName, folders: read.nFolders, sameName: read.sameName, totals: sc.totals, leaves: sc.leaves };
     const text = JSON.stringify({ v: 1, when: t0, folder: core.folder, folders: core.folders, sameName: core.sameName, ms, totals: core.totals, leaves: core.leaves });
-    want.push({ scope: g, name: "scan-google/" + g + "/meta", text, h: hashOf(JSON.stringify(core)) });
+    want.push({ scope: g, name: prefix + g + "/meta", text, h: hashOf(JSON.stringify(core)) });
   }
   const wanted = new Set(want.map((w) => w.name)), pTomb = (prev && prev.tombVer) || {};
   for (const name of Object.keys(pHashes)) {
-    if (pHashes[name] === null || wanted.has(name) || name === "scan-status-google") continue;
-    const scope = scopeOfName(name);
+    if (pHashes[name] === null || wanted.has(name) || name === statusName) continue;
+    const scope = scopeOf(name);
     if (scope) { want.push({ scope, name, text: null, h: null, force: true }); wanted.add(name); }
   }
-  // Any other scan item of an approved group still on the server (state lost, an overlapping run, a browser scan with
-  // another chunk layout): removed too, or the dashboard would count its files twice. Each only once per version.
-  for (const name of Object.keys(serverVer)) {
-    const scope = scopeOfName(name);
+  // Any other scan item of this source of an approved group still on the server (state lost, an overlapping run, a
+  // browser scan with another chunk layout): removed too, or the dashboard would count its files twice. Each only once
+  // per version. Another source's items are never touched.
+  for (const name of Object.keys(sh.serverVer)) {
+    const scope = scopeOf(name);
     if (!scope || scope === "company" || !approved[scope] || wanted.has(name)) continue;
-    if (pTomb[name] === serverVer[name]) continue;
+    if (pTomb[name] === sh.serverVer[name]) continue;
     want.push({ scope, name, text: null, h: null, force: true }); wanted.add(name);
   }
   // Status: counts only, written every run (last check time).
@@ -419,24 +565,24 @@ async function runInner(deps, opts, ledger, saveLedger, lease) {
     changes = out;
   }
   const lastFull = mode === "full" ? t0 : (prev && prev.lastFull) || t0;
-  const statusText = JSON.stringify({ v: 1, source: "google", by: "scanner", folder: rootName, checkedAt: t0, groups: S.statusOf(st.scopes, t0).groups, lastFull, changes });
-  want.push({ scope: "company", name: "scan-status-google", text: statusText, h: hashOf(statusText), always: true });
+  const statusText = JSON.stringify({ v: 1, source: src, by: "scanner", folder: rootName, checkedAt: t0, groups: S.statusOf(st.scopes, t0).groups, lastFull, changes });
+  want.push({ scope: "company", name: statusName, text: statusText, h: hashOf(statusText), always: true });
 
   const toSend = [], withheld = new Set(), pWrote = (prev && prev.wrote) || {};
   for (const w of want) {
     const keyChanged = approved[w.scope] && pKeyVer[w.scope] !== approved[w.scope].version;
     // Someone else wrote on top of our last write (or the state predates this record): write it again.
-    const overwritten = w.text !== null && serverVer[w.name] !== pWrote[w.name];
+    const overwritten = w.text !== null && sh.serverVer[w.name] !== pWrote[w.name];
     if (!w.always && !keyChanged && !overwritten && w.h === pHashes[w.name]) continue;
     if (w.text === null && !w.force) continue;
     if (!approved[w.scope]) { withheld.add(w.scope); continue; }
     toSend.push(w);
   }
-  for (const s of withheld) log("Results for " + s + " held back: " + (notes[s] || "no approved key for this group yet; ask an Admin to refresh the scanner map") + ".");
+  for (const s of withheld) log((src === "google" ? "" : WORD[src] + ": ") + "Results for " + s + " held back: " + (notes[s] || "no approved key for this group yet; ask an Admin to refresh the scanner map") + ".");
 
   // 5. Lock, sign and send in calls of at most 5 MB and 200 items, each at the server's current version + 1.
   async function seal(w) {
-    const row = await K.writeItem(approved[w.scope], w.name, { v: w.text, at: t0 }, signer, (serverVer[w.name] || 0) + 1);
+    const row = await K.writeItem(approved[w.scope], w.name, { v: w.text, at: t0 }, signer, (sh.serverVer[w.name] || 0) + 1);
     const item = { scope: row.scope, name: row.name, key_version: row.version, version: row.rev, blob: row.blob, sig: row.sig, signer: row.signer };
     const size = Buffer.byteLength(JSON.stringify(row.blob));
     if (size > limits.maxItemBlob) throw serverError("One part of the scan results is too large to send (" + size + " bytes; the limit is " + limits.maxItemBlob + "). Nothing was saved.");
@@ -450,27 +596,27 @@ async function runInner(deps, opts, ledger, saveLedger, lease) {
     if (res && res.ok !== true && res.error === "version_conflict") {
       // Someone (a browser) wrote one of these items since we read the versions: read them again, retry once.
       log("An item changed on the server since this run started: reading the current versions and trying once more.");
-      keys = await supabase.keys();
-      serverVer = Object.assign({}, (keys && keys.versions) || {});
+      const keys = await supabase.keys();
+      sh.serverVer = Object.assign({}, (keys && keys.versions) || {});
       const again = [];
       for (const it of batch) again.push(await seal(byName[it.name]));
       batch = again;
       res = await supabase.put(batch);
     }
     if (!res || res.ok !== true) throw serverError("The CleanByte server refused the scan results (" + ((res && res.error) || "no answer") + ")" + (res && res.hint ? ": " + res.hint : "") + ". Nothing new was saved; the next run tries again.");
-    for (const it of batch) serverVer[it.name] = it.version;
+    for (const it of batch) sh.serverVer[it.name] = it.version;
     sent += batch.length;
     await lease.touch();
   }
 
   // 6. Save the state only now: every write of this run was accepted.
   const hashes = Object.assign({}, pHashes), keyVer = Object.assign({}, pKeyVer), tombVer = Object.assign({}, pTomb);
-  for (const w of toSend) { hashes[w.name] = w.h; if (w.text === null) tombVer[w.name] = serverVer[w.name]; else delete tombVer[w.name]; }
+  for (const w of toSend) { hashes[w.name] = w.h; if (w.text === null) tombVer[w.name] = sh.serverVer[w.name]; else delete tombVer[w.name]; }
   // The version this scanner last wrote, per item it wants on the server (held-back groups keep their old record).
   const wrote = {}, sentNames = new Set(toSend.map((w) => w.name));
   for (const w of want) {
     if (w.text === null) continue;
-    if (sentNames.has(w.name)) wrote[w.name] = serverVer[w.name];
+    if (sentNames.has(w.name)) wrote[w.name] = sh.serverVer[w.name];
     else if (pWrote[w.name] !== undefined) wrote[w.name] = pWrote[w.name];
   }
   for (const g of Object.keys(st.scopes)) if (approved[g] && !withheld.has(g)) keyVer[g] = approved[g].version;
@@ -482,25 +628,10 @@ async function runInner(deps, opts, ledger, saveLedger, lease) {
       tokens: read.tokens, lastFull, ms, hashes, keyVer, tombVer, wrote, checkedAt: t0 },
     files, folders: read.folders, scopes: st.scopes
   });
-  // 7. Billing (2026-12-07): after a full run only, report the total size of every file seen (all departments
-  // together) and one storage source. Numbers only. One single attempt, raced against a timeout (default 10 s):
-  // a failure or a hang is logged and never fails or holds up the run. It stays here, while the lease is held, so
-  // the call is counted in this run's pacing ledger; the bound keeps it far inside the lease time.
-  if (mode === "full" && typeof supabase.usage === "function") {
-    const total = Object.keys(st.scopes).reduce((a, g) => a + ((st.scopes[g].totals && +st.scopes[g].totals.bytes) || 0), 0);
-    const limitMs = deps.usageTimeout || 10000;
-    let timer = null;
-    const timeout = new Promise((resolve) => { timer = setTimeout(() => resolve("timeout"), limitMs); });
-    try {
-      const r = await Promise.race([Promise.resolve().then(() => supabase.usage(total, 1)), timeout]);
-      if (r === "timeout") log("The data size for billing got no answer within " + Math.round(limitMs / 1000) + " s; the next full run reports it again.");
-      else if (!r || r.ok !== true) log("The data size for billing was not accepted (" + ((r && r.error) || "no answer") + "); the next full run reports it again.");
-    } catch (e) { log("The data size for billing could not be sent (" + (e && e.message ? e.message : String(e)) + "); the next full run reports it again."); }
-    finally { clearTimeout(timer); }
-  }
+  const bytes = Object.keys(st.scopes).reduce((a, g) => a + ((st.scopes[g].totals && +st.scopes[g].totals.bytes) || 0), 0);
   const summary = { mode, files: fileList.length, sent, withheld: Array.from(withheld).sort() };
-  log("Done (" + mode + "): " + summary.files + " files, " + sent + " locked items sent" + (summary.withheld.length ? ", " + summary.withheld.length + " group(s) held back" : "") + ".");
-  return summary;
+  log((src === "google" ? "Done" : WORD[src] + " done") + " (" + mode + "): " + summary.files + " files, " + sent + " locked items sent" + (summary.withheld.length ? ", " + summary.withheld.length + " group(s) held back" : "") + ".");
+  return Object.assign(summary, { bytes });
 }
 
 module.exports = { run, pathOf, pidsOf, approveKeys, belongs, NOT_APPROVED };
