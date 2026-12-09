@@ -99,13 +99,13 @@
     var sig = await C.sign(admin.privateKey, signedBytes(d));
     var signJwk = { kty: admin.signJwk.kty, crv: admin.signJwk.crv, x: admin.signJwk.x, y: admin.signJwk.y };
     var inner = TE.encode(JSON.stringify({ doc: d, sig: C.b64(sig), signJwk: signJwk }));
-    // Sealed as v1 (cbcrypto CASA 7a) on purpose: cloud scanners already running were built before sealed box v2 and
-    // could not open a v2 map. Switch to v2 (drop {version: 1}) once every scanner runs the 2026-12-07 shared code.
+    // Sealed as v2 since 2026-12-09: every cloud scanner runs the 2026-12-07 shared code (image 8014107), which
+    // opens v2 maps. Older scanner images cannot open a v2 map: redeploy them first.
     var box = await C.seal(scannerSealJwk, inner, sealAad(d.companyId), { version: MAP_SEAL_VERSION });
     return { v: 1, epk: C.b64(box.epk), iv: C.b64(box.iv), ct: C.b64(box.ct) };
   }
 
-  var MAP_SEAL_VERSION = 1;
+  var MAP_SEAL_VERSION = 2;
   // opts = {companyId, adminFingerprint, minCounter, sealPublicJwk?}. Returns the checked doc. Throws CBLockError
   // (plain English). sealPublicJwk: the scanner's own public seal key, needed to open a v2 sealed map with a
   // non-extractable private key (cbcrypto openSealed).
