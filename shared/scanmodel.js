@@ -15,6 +15,80 @@
   function isArchived(path) { return (" / " + (path || "") + " / ").indexOf(" / " + ARCHIVE + " / ") >= 0; }
   function plural(n, w, pl) { return n + " " + (n === 1 ? w : pl || w + "s"); }
 
+  /* The company's own archive folder (task 7, 2026-12-09). Archive and "Compress and archive" put files there.
+     Folders are relative paths below the scanned folder ("Finance/Archive"); for Backblaze B2 they start with the
+     connected prefix (opts.rootRel), which itself is never the archive. Pure: also run by the cloud scanner. */
+  // What a person may choose per suggestion (the AI's pick first). "Compress and archive" is offered on every one
+  // (task 7, 2026-12-09); for records only delete stays blocked (the zip keeps them).
+  var CHOICES = {
+    dup: ["keepone", "keeponearchive", "compress", "keep", "owner", "cold"],
+    duprec: ["keeponearchive", "compress", "keep", "owner", "cold"],
+    temp: ["delete", "archive", "compress", "keep", "owner"],
+    old: ["archive", "delete", "compress", "keep", "owner", "cold"],
+    personal: ["owner", "archive", "compress", "delete", "keep"],
+    empty: ["delete", "compress", "keep"],
+    large: ["archive", "delete", "compress", "keep", "owner", "cold"],
+    public: ["unshare", "compress", "keep"]
+  };
+  var ARCH_NAME = /^(archive|archives|archived|old files|أرشيف)$/i;   // last part, spaces trimmed
+  function under(dir, root) { return !root ? !!dir : dir.indexOf(root + "/") === 0; }
+  // {folder: number of files in it and below} for every folder below the connected folder.
+  // Review fix (task 7): a folder whose own name contains "/" cannot be named safely by a path (Google Drive allows it),
+  // so it and everything below it are left out of the folder list and the archive search (slashFolders counts them).
+  function rawSegs(path) { var p = String(path || "").split(" / "); p.shift(); return p.filter(function (x) { return x !== ""; }); }
+  function folderCounts(files, rootRel) {
+    var out = {}; rootRel = String(rootRel || "");
+    (files || []).forEach(function (f) {
+      var segs = rawSegs(f.path);
+      for (var n = 1; n <= segs.length; n++) {
+        if (segs[n - 1].indexOf("/") >= 0) break;
+        var d = segs.slice(0, n).join("/"); if (under(d, rootRel)) out[d] = (out[d] || 0) + 1;
+      }
+    });
+    return out;
+  }
+  function slashFolders(files) {
+    var seen = {};
+    (files || []).forEach(function (f) { var segs = rawSegs(f.path); for (var n = 0; n < segs.length; n++) if (segs[n].indexOf("/") >= 0) { seen[segs.slice(0, n + 1).join(" / ")] = true; break; } });
+    return Object.keys(seen).length;
+  }
+  function folderList(files, opts) { return Object.keys(folderCounts(files, opts && opts.rootRel)).sort(); }
+  // Every folder named like an archive: shallowest first, then the one with the most files.
+  function archiveFolders(files, opts) {
+    var c = folderCounts(files, opts && opts.rootRel);
+    return Object.keys(c).filter(function (d) { return ARCH_NAME.test(d.split("/").pop().trim()); })
+      .map(function (d) { return { dir: d, files: c[d] }; })
+      .sort(function (a, b) { return a.dir.split("/").length - b.dir.split("/").length || b.files - a.files || (a.dir < b.dir ? -1 : a.dir > b.dir ? 1 : 0); });
+  }
+  // The company's archive folder (ruling 2026-12-09): an archive-named folder DIRECTLY in the scanned root (for B2,
+  // directly below the prefix); on a tie the one with the most files. A deeper one ("Sales/CRM exports/Archive") is a
+  // department's archive: listed in the picker, never the default. None at the top: a new "Archive" there.
+  function archiveFolder(files, opts) {
+    var rootRel = String((opts && opts.rootRel) || ""), top = (rootRel ? rootRel.split("/").length : 0) + 1;
+    var f = archiveFolders(files, opts).filter(function (x) { return x.dir.split("/").length === top; })[0];
+    return f ? { dir: f.dir, files: f.files, isNew: false } : { dir: (rootRel ? rootRel + "/" : "") + "Archive", files: 0, isNew: true };
+  }
+  // Is a file already archived? In the old "CleanByte Archive", in any archive-named folder, or one CleanByte
+  // archived into a folder a person chose (opts.archivedKeys: {<stored id>: true}).
+  function archivedTest(files, opts) {
+    opts = opts || {};
+    // Every archive-named folder counts: the company's at the top and a department's deeper down, plus the folder the
+    // company chose as its archive (opts.archiveDir, the same for everyone). archivedKeys: {<stored file id>: true} for
+    // files CleanByte archived or zipped into any other folder (review fix: by id, never by path and name).
+    var dirs = archiveFolders(files, opts).map(function (x) { return x.dir; }), keys = opts.archivedKeys || {};
+    // Review fixes 2: the chosen folder counts only when archive-named or new (no scanned file in it yet), so an
+    // ordinary folder full of work files never hides them from suggestions.
+    if (opts.archiveDir) {
+      var ad = String(opts.archiveDir), used = files.some(function (f) { var r = relPath(f.path); return r === ad || r.indexOf(ad + "/") === 0; });
+      if (ARCH_NAME.test(ad.split("/").pop().trim()) || !used) dirs.push(ad);
+    }
+    return function (f) {
+      if (isArchived(f.path) || keys[f.id] === true) return true;
+      var r = relPath(f.path);
+      return dirs.some(function (dir) { return r === dir || r.indexOf(dir + "/") === 0; });
+    };
+  }
+
   // opts: {root:{name}, nFolders, ms, sameName, kept:{id:true}, keepPref, now, groupOf(file)->scope (optional)}
   function analyse(files, opts) {
     opts = opts || {};
@@ -22,6 +96,7 @@
     var now = opts.now || Date.now(), Y3 = 3 * 365.25 * 864e5, total = 0, groups = {}, cats = { duplicate: [], temp: [], old: [], large: [], empty: [] }, publicLinks = [];
     var kept = opts.kept || {}, keepPref = opts.keepPref || null, archived = { files: 0, bytes: 0 };
     var keptOf = {};  // id of a duplicate -> id of the copy that is kept
+    var inArchive = archivedTest(files, { rootRel: opts.rootRel, archivedKeys: opts.archivedKeys, archiveDir: opts.archiveDir });
     // Records (2026-12-06): which files are possible records to keep. The department map that applies to a file is
     // opts.records.groupOf(file) if given (the scanner), else groupFor(file, opts.map) (the browser).
     var RECS = opts.records || {}, periods = RECS.periods || RC.DEFAULT_PERIODS, maps = RECS.maps || {};
@@ -31,8 +106,8 @@
     function setRec(f, type, until, confirmed) { if (type && type !== "none") recOf[f.id] = { type: type, until: typeof until === "number" && isFinite(until) ? until : null, confirmed: !!confirmed }; }
     files.forEach(function (f) {
       f.bytes = +(f.size || 0); total += f.bytes;
-      // Files in "CleanByte Archive" were dealt with already: counted in storage, never suggested again.
-      if (isArchived(f.path)) { f.archived = true; archived.files++; archived.bytes += f.bytes; return; }
+      // Files in an archive folder were dealt with already: counted in storage, never suggested again.
+      if (inArchive(f)) { f.archived = true; archived.files++; archived.bytes += f.bytes; return; }
       var rc = RC.isProtected(f, maps[scopeOf(f)] || {}, periods, now);
       setRec(f, rc.type, rc.until, rc.confirmed);
       if (rc.protected) prot[f.id] = true;
@@ -92,14 +167,14 @@
     function plan(id, type, title, list, choices) { var fl = list.slice().sort(function (a, b) { return b.bytes - a.bytes; }); return { id: id, type: type, title: title, files: fl.map(slim), bytes: fl.reduce(function (t, f) { return t + f.bytes; }, 0), choices: choices, deleteBlocked: fl.filter(function (f) { return prot[f.id]; }).map(function (f) { return f.id; }) }; }
     var oldList = cats.old.filter(function (f) { return !persSet[f.id]; }).concat(recs.oldrec), persList = cats.old.filter(function (f) { return persSet[f.id]; });
     var plans = [
-      plan("dup", "keepone", plural(cats.duplicate.length, "exact duplicate") + " (one copy of each is kept)", cats.duplicate, ["keepone", "keeponearchive", "keep", "owner", "cold"]),
-      plan("duprec", "keeponearchive", plural(recs.duprec.length, "copy", "copies") + " of records you must keep (one copy of each is kept, the others archived)", recs.duprec, ["keeponearchive", "keep", "owner", "cold"]),
-      plan("temp", "delete", plural(cats.temp.length, "temporary file") + " and leftover copies", cats.temp, ["delete", "archive", "compress", "keep", "owner"]),
-      plan("old", "archive", plural(oldList.length, "file") + " not changed or opened in 3+ years", oldList, ["archive", "delete", "compress", "keep", "owner", "cold"]),
-      plan("personal", "owner", plural(persList.length, "personal data file") + " to check: are they still needed?", persList, ["owner", "archive", "delete", "keep"]),
-      plan("empty", "delete", plural(cats.empty.length, "empty file"), cats.empty, ["delete", "keep"]),
-      plan("large", "archive", plural(cats.large.length, "large media file") + " and archives", cats.large, ["archive", "delete", "compress", "keep", "owner", "cold"]),
-      plan("public", "unshare", plural(publicLinks.length, "file") + " shared with anyone who has the link", publicLinks, ["unshare", "keep"])
+      plan("dup", "keepone", plural(cats.duplicate.length, "exact duplicate") + " (one copy of each is kept)", cats.duplicate, CHOICES.dup.slice()),
+      plan("duprec", "keeponearchive", plural(recs.duprec.length, "copy", "copies") + " of records you must keep (one copy of each is kept, the others archived)", recs.duprec, CHOICES.duprec.slice()),
+      plan("temp", "delete", plural(cats.temp.length, "temporary file") + " and leftover copies", cats.temp, CHOICES.temp.slice()),
+      plan("old", "archive", plural(oldList.length, "file") + " not changed or opened in 3+ years", oldList, CHOICES.old.slice()),
+      plan("personal", "owner", plural(persList.length, "personal data file") + " to check: are they still needed?", persList, CHOICES.personal.slice()),
+      plan("empty", "delete", plural(cats.empty.length, "empty file"), cats.empty, CHOICES.empty.slice()),
+      plan("large", "archive", plural(cats.large.length, "large media file") + " and archives", cats.large, CHOICES.large.slice()),
+      plan("public", "unshare", plural(publicLinks.length, "file") + " shared with anyone who has the link", publicLinks, CHOICES.public.slice())
     ].filter(function (p) { return p.files.length; });
     // One flat list of findings (a file can be in "public" as well as another category).
     var findings = [];
@@ -279,6 +354,6 @@
     return { findable: known ? cl(Math.round(100 * (a.findable || 0) / known)) : null, finalVersion: cl(Math.round(100 - 100 * (a.finalVersionBad || 0) / n)), access: cl(100 - 4 * (a.publicLinks || 0)), owner: cl(Math.round(100 * (a.owned || 0) / n)) };
   }
 
-  var api = { driversOf: driversOf, analyse: analyse, groupFor: groupFor, split: split, build: build, applyChanges: applyChanges, statusOf: statusOf, CHUNK: CHUNK, TEMP: TEMP };
+  var api = { slashFolders: slashFolders, CHOICES: CHOICES, archiveFolder: archiveFolder, archiveFolders: archiveFolders, archivedTest: archivedTest, folderList: folderList, ARCH_NAME: ARCH_NAME, driversOf: driversOf, analyse: analyse, groupFor: groupFor, split: split, build: build, applyChanges: applyChanges, statusOf: statusOf, CHUNK: CHUNK, TEMP: TEMP };
   if (typeof module !== "undefined" && module.exports) module.exports = api; else root.CBScan = api;
 })(typeof window !== "undefined" ? window : this);

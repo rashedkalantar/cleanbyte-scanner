@@ -6,7 +6,8 @@
   "use strict";
   var TYPES = ["accounting", "tax", "vat", "personal", "none"];
   var DEFAULT_PERIODS = { accounting: 10, tax: 7, vat: 5 };
-  var DELETING = ["delete", "keepone", "compress"];
+  // Compress is not here (task 7, 2026-12-09): the zip keeps every record, so records may be compressed; only delete is blocked.
+  var DELETING = ["delete", "keepone"];
   var LABEL = { accounting: "Accounting", tax: "Tax", vat: "VAT", personal: "Personal data", none: "Not a record" };
 
   // Keyword table: one place to extend. Checked in this order, first type that matches wins

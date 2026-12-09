@@ -32,6 +32,8 @@ async function mapDoc(w, o) {
   if (o.noDrives) delete doc.sharedDriveIds;   // no list: every shared drive the admin account can see
   // Map v2: confirmed record folders and keeping periods.
   if (o.records || o.periods) { doc.v = 2; doc.records = o.records || {}; doc.periods = o.periods || { accounting: 10, tax: 7, vat: 5 }; }
+  // Task 7 review fix 3: files CleanByte archived (ids per storage) and the company's chosen archive folder.
+  if (o.archived) { doc.v = 2; doc.records = doc.records || {}; doc.periods = doc.periods || { accounting: 10, tax: 7, vat: 5 }; doc.archived = o.archived; }
   return doc;
 }
 async function envelope(w, o) {

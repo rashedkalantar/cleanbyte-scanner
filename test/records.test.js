@@ -27,7 +27,7 @@ async function opened(t, name) {
   const items = t.srv.puts.flat().filter((i) => i.name === name);
   return JSON.parse((await F.openRow(t.w, items[items.length - 1])).v);
 }
-const DELETING = ["delete", "keepone", "compress"];
+const DELETING = ["delete", "keepone"];   // compress keeps records in the zip (task 7, 2026-12-09)
 
 test("v1 map guesses still protect", async () => {
   const t = await setup();
@@ -84,4 +84,30 @@ test("v2 map: a confirmed folder protects what the guess would not", async () =>
   assert.ok(fin.findings.some((x) => x.id === "r2" && x.cat === "oldrec" && x.prot));
   const status = await opened(t, "scan-status-google");
   assert.strictEqual(status.groups["dept:finance"].audit.records.confirmed, 3);   // a1, r1, r2 sit in fin1
+});
+
+// --- Task 7 review fix 3: the map carries the files CleanByte archived, so scanner results never suggest them again ---
+test("v2 map: archived file ids and the company's archive folder are honoured by the scanner", async () => {
+  const t = await setup({ map: { archived: { google: { ids: ["r2"], dest: "Finance stuff" } } } });
+  await t.go("full");
+  const fin = await opened(t, "scan-google/dept:finance/b:");
+  assert.ok(!fin.findings.some((x) => x.id === "r2"), "r2 was archived by CleanByte: not suggested");
+  assert.deepStrictEqual(M.archivedOpts({ v: 2, archived: { google: { ids: ["a", "b"], dest: "Old" } } }, "google"), { archivedKeys: { a: true, b: true }, archiveDir: "Old" });
+  assert.deepStrictEqual(M.archivedOpts({ v: 2, archived: { google: { ids: ["a"] } } }, "dropbox"), { archivedKeys: {}, archiveDir: undefined });
+  assert.deepStrictEqual(M.archivedOpts({ v: 1 }, "google"), { archivedKeys: {}, archiveDir: undefined });
+});
+test("map check: the archived list must be ids per known storage, and not too long", () => {
+  const base = { v: 2, companyId: "c", counter: 1, issuedAt: 1, adminId: "a", owners: {}, left: [], keys: { company: { version: 1, fingerprint: "F" } }, records: {}, periods: { accounting: 10, tax: 7, vat: 5 } };
+  M.check(Object.assign({}, base, { archived: { google: { ids: ["x"], dest: "Archive" }, dropbox: { ids: [] } } }));
+  assert.throws(() => M.check(Object.assign({}, base, { archived: { ftp: { ids: [] } } })), /archived/);
+  assert.throws(() => M.check(Object.assign({}, base, { archived: { google: { ids: [5] } } })), /archived/);
+  assert.throws(() => M.check(Object.assign({}, base, { archived: { google: { ids: [], dest: "../x" } } })), /archived/);
+  assert.throws(() => M.check(Object.assign({}, base, { archived: { google: { ids: new Array(M.ARCHIVED_MAX + 1).fill("i") } } })), /archived/);
+});
+test("review 2: the archive folder is read relative to the scanner's own root (same folder as the dashboard's)", () => {
+  const doc = { v: 2, archived: { google: { ids: [], dest: "Archive", base: "CleanByte test folder" }, dropbox: { ids: [], dest: "Old files", base: "CleanByte test folder" } } };
+  assert.strictEqual(M.archivedOpts(doc, "google", "CleanByte test folder").archiveDir, "Archive", "root folder mode: same path");
+  assert.strictEqual(M.archivedOpts(doc, "google", "").archiveDir, "CleanByte test folder/Archive", "whole-drive mode: below My Drive");
+  assert.strictEqual(M.archivedOpts(doc, "google", "Another root").archiveDir, undefined, "another root: cannot be mapped");
+  assert.strictEqual(M.archivedOpts(doc, "dropbox", "/CleanByte test folder").archiveDir, "Old files");
 });

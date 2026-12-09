@@ -22,6 +22,9 @@
      records: {<scope>: {<folderId>: {type, admin, raise?}}}  confirmed record folders as readers honour them
               (records.js mergeForScanner of the dashboard's readRecords for Google Drive), and
      periods: {accounting, tax, vat}  keeping periods in whole years (1 to 100), as set in the settings.
+   Task 7 review fix 3 (2026-12-09), optional in v2:
+     archived: {google|dropbox: {ids: [stored file ids CleanByte archived or zipped, newest first, at most
+               ARCHIVED_MAX], dest?: the company's chosen archive folder}}, so scanner results never suggest them again.
    The signed bytes and the TAG do not change; doc.v says which format it is. A v1 map still opens: the scanner then
    uses the guesses and the default periods (recordsOpts). */
 (function (root) {
@@ -62,6 +65,37 @@
       throw new Error("The scanner map's keeping periods must be whole years from 1 to 100.");
   }
 
+  // Ruling (task 7 review fix 3): at most 20,000 archived ids per storage in the map (about 1 MB at most); the newest
+  // are kept. Older archived files past the cap may be suggested again by the scanner (the dashboard still hides them).
+  var ARCHIVED_MAX = 20000, ARCH_SRC = ["google", "dropbox"];
+  function goodDir(d) { return typeof d === "string" && d.length > 0 && d.length <= 1024 && d.charAt(0) !== "/" && !d.split("/").some(function (x) { return !x || x === "." || x === ".."; }); }
+  function checkArchived(a) {
+    var bad = "The scanner map's archived list is not in a known format.";
+    if (!plain(a)) throw new Error(bad);
+    Object.keys(a).forEach(function (src) {
+      var e = a[src];
+      if (ARCH_SRC.indexOf(src) < 0 || !plain(e) || !Array.isArray(e.ids) || e.ids.length > ARCHIVED_MAX) throw new Error(bad);
+      if (e.ids.some(function (id) { return typeof id !== "string" || !id || id.length > 1024; })) throw new Error(bad);
+      if (e.dest !== undefined && !goodDir(e.dest)) throw new Error(bad);
+      if (e.base !== undefined && !goodBase(e.base)) throw new Error(bad);
+    });
+  }
+  function goodBase(b) { return typeof b === "string" && b.length > 0 && b.length <= 255 && b.indexOf("/") < 0 && b !== "." && b !== ".."; }
+  // What the scanner's scan model uses for one storage: {archivedKeys: {id: true}, archiveDir}.
+  // Review fixes 2: the dashboard names the archive folder below its own root folder (e.base, e.g. "CleanByte test
+  // folder"); the scanner's paths are below its root (scannerRoot: CB_ROOT_FOLDER name, or the CB_DROPBOX_ROOT path).
+  // Same root folder: the same path. Whole storage (no root): the folder sits below the dashboard's root folder. Any
+  // other root: it cannot be placed, so only the archived ids count.
+  function archivedOpts(doc, src, scannerRoot) {
+    var e = doc && doc.v === 2 && plain(doc.archived) && plain(doc.archived[src]) ? doc.archived[src] : null, keys = {};
+    if (e && Array.isArray(e.ids)) e.ids.forEach(function (id) { keys[id] = true; });
+    var dir = e && goodDir(e.dest) ? e.dest : undefined;
+    if (dir && e.base !== undefined && scannerRoot !== undefined) {
+      var leaf = String(scannerRoot || "").split("/").filter(Boolean).pop() || "";
+      dir = !leaf ? (goodBase(e.base) ? e.base + "/" + dir : undefined) : leaf === e.base ? dir : undefined;
+    }
+    return { archivedKeys: keys, archiveDir: dir };
+  }
   // Throws a plain-English error for a doc that is not a valid scanner map.
   function check(doc) {
     if (!doc || typeof doc !== "object" || (doc.v !== 1 && doc.v !== 2)) throw new Error("The scanner map is not in a known format.");
@@ -84,7 +118,7 @@
         throw new Error("The scanner map has a key entry CleanByte cannot use.");
     });
     if (!doc.keys.company) throw new Error("The scanner map has no company key.");
-    if (doc.v === 2) { checkRecords(doc.records); checkPeriods(doc.periods); }
+    if (doc.v === 2) { checkRecords(doc.records); checkPeriods(doc.periods); if (doc.archived !== undefined) checkArchived(doc.archived); }
     return doc;
   }
 
@@ -143,6 +177,6 @@
       periods: v2 ? { accounting: doc.periods.accounting, tax: doc.periods.tax, vat: doc.periods.vat } : Object.assign({}, RC().DEFAULT_PERIODS) };
   }
 
-  var api = { makeOwnerMap: makeOwnerMap, openOwnerMap: openOwnerMap, check: check, scanMap: scanMap, recordsOpts: recordsOpts, canon: canon, normFpr: normFpr, TAG: TAG };
+  var api = { archivedOpts: archivedOpts, ARCHIVED_MAX: ARCHIVED_MAX, makeOwnerMap: makeOwnerMap, openOwnerMap: openOwnerMap, check: check, scanMap: scanMap, recordsOpts: recordsOpts, canon: canon, normFpr: normFpr, TAG: TAG };
   if (node) module.exports = api; else root.CBScannerMap = api;
 })(typeof globalThis !== "undefined" ? globalThis : this);

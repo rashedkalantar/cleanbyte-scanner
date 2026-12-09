@@ -462,7 +462,7 @@
     if (isPerson(scope)) return scope === "person:" + signerId;
     if (who.role === "admin" || who.role === "super_admin") return true;
     // Admin record confirmations "records-<source>/<dept scope>" (part 3 review fix 1; migration 0021): Admins only.
-    if (typeof name === "string" && /^records-(?:google|dropbox)\//.test(name)) return false;
+    if (typeof name === "string" && /^records-(?:google|dropbox|b2)\//.test(name)) return false;
     if (scope.indexOf("dept:") === 0) return who.role === "dept_head" && Array.isArray(who.depts) && who.depts.indexOf(scope.slice(5)) >= 0;
     return false;
   }

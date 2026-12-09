@@ -14,7 +14,7 @@ const NOW = Date.parse("2026-12-05T08:00:00.000Z");
 const OLD = "2021-03-01T10:00:00.000Z";   // 3+ years old, inside the 10-year accounting period
 const FOLDER = "application/vnd.google-apps.folder";
 const OWNER = [{ displayName: "Alice Person", emailAddress: "alice@co.example" }];
-const DELETING = ["delete", "keepone", "compress"];
+const DELETING = ["delete", "keepone"];   // compress keeps records in the zip (task 7, 2026-12-09)
 
 function tree() {
   // "Misc" and "notes.txt" are not guessed as records: only a confirmation protects them.
@@ -60,7 +60,7 @@ test("dropbox pass: without a confirmation the old file in /misc is ordinary was
   for (const a of ["delete", "compress"]) assert.strictEqual(guard(fin, null, a).allowed.length, 1, a);
 });
 
-test("dropbox pass: a Dropbox folder confirmed as a record in the map protects the file (no delete or compress)", async () => {
+test("dropbox pass: a Dropbox folder confirmed as a record in the map protects the file (no delete; compress keeps it in the zip)", async () => {
   const MAPREC = { "/misc": { type: "accounting", admin: true } };
   const fin = await runWith({ records: { "dept:finance": MAPREC }, periods: PERIODS });
   const f1 = fin.findings.filter((x) => x.id === "id:n1");
@@ -69,10 +69,11 @@ test("dropbox pass: a Dropbox folder confirmed as a record in the map protects t
   assert.strictEqual(n1.rec.type, "accounting");
   for (const p of plansOf(fin, MAPREC)) {
     if (DELETING.indexOf(p.type) >= 0) assert.ok(!p.files.some((x) => x.id === "id:n1"), p.id);
-    if (p.files.some((x) => x.id === "id:n1")) assert.ok(p.deleteBlocked.indexOf("id:n1") >= 0, "delete and compress blocked in " + p.id);
+    if (p.files.some((x) => x.id === "id:n1")) assert.ok(p.deleteBlocked.indexOf("id:n1") >= 0, "delete blocked in " + p.id);
   }
   for (const a of DELETING) {
     const g = guard(fin, MAPREC, a);
     assert.strictEqual(g.allowed.length, 0, a); assert.strictEqual(g.blocked[0].type, "accounting");
   }
+  assert.strictEqual(guard(fin, MAPREC, "compress").allowed.length, 1, "records may be compressed");
 });

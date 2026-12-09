@@ -515,7 +515,9 @@ async function sourcePass(deps, sh, p, o) {
   // Records (part 3): confirmed folders and keeping periods from a v2 map; a v1 map gives the guesses and default
   // periods. Each file uses the map of its own department, exactly as the dashboard does.
   const records = Object.assign(M.recordsOpts(doc), { groupOf: (f) => S.groupFor(f, map) });
-  const st = S.build(fileList, map, { root: { name: rootName || (src === "google" ? "Google Drive" : "Dropbox") }, nFolders: read.nFolders, ms, sameName: read.sameName, now: t0, records }, sameRoot ? prev.leaves : undefined);
+  // Task 7 review fix 3: files CleanByte archived (stored ids) and the company's archive folder, from a v2 map.
+  const arch = M.archivedOpts(doc, src, rootName || "");   // review fixes 2: the archive folder below the scanner's own root
+  const st = S.build(fileList, map, { root: { name: rootName || (src === "google" ? "Google Drive" : "Dropbox") }, nFolders: read.nFolders, ms, sameName: read.sameName, now: t0, records, archivedKeys: arch.archivedKeys, archiveDir: arch.archiveDir }, sameRoot ? prev.leaves : undefined);
 
   // 4. What to send: items whose content changed (times excluded), items of groups whose key changed, removals.
   const pHashes = (prev && prev.hashes) || {}, pKeyVer = (prev && prev.keyVer) || {};
