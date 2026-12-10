@@ -7,12 +7,17 @@
   "use strict";
   var RC = (typeof module !== "undefined" && module.exports) ? require("./records.js") : root.CBRecords;
   var ARCHIVE = "CleanByte Archive", CHUNK = 2000;  // 2,000 files: a sealed chunk stays under the server's 2 MB item cap
+  // No limits (2026-12-10): a bucket is also split when its content passes CHUNK_BYTES of JSON (long names and paths),
+  // so a sealed chunk (base64 and envelope, under 1.4 times) always fits the server's 2 MB item size.
+  var CHUNK_BYTES = 1200000;
   var TEMP = /^~\$|\.tmp$|\.temp$|\.bak$|\.old$|^copy of |\(\d+\)(\.\w+)?$|[ _-](copy|old|backup)(\s*\d*)?\.\w+$/i;
   var MEDIA = /^(video|audio)\//;
 
   function relPath(path) { var p = String(path || "").split(" / "); p.shift(); return p.join("/"); }
   function topOf(f) { return relPath(f.path).split("/")[0] || ""; }
-  function isArchived(path) { return (" / " + (path || "") + " / ").indexOf(" / " + ARCHIVE + " / ") >= 0; }
+  // "CleanByte cold storage" (2026-12-09): files CleanByte moved to cheaper storage are dealt with too, like an archive.
+  var COLD = "CleanByte cold storage";
+  function isArchived(path) { var p = " / " + (path || "") + " / "; return p.indexOf(" / " + ARCHIVE + " / ") >= 0 || p.indexOf(" / " + COLD + " / ") >= 0; }
   function plural(n, w, pl) { return n + " " + (n === 1 ? w : pl || w + "s"); }
 
   /* The company's own archive folder (task 7, 2026-12-09). Archive and "Compress and archive" put files there.
@@ -223,6 +228,8 @@
   function bitsOf(id) { var h = hash(id), s = ""; for (var i = 31; i >= 0; i--) s += (h >>> i) & 1; return s; }
   function bucketOf(bits, leaves) { for (var l = 0; l <= 32; l++) if (leaves[bits.slice(0, l)]) return bits.slice(0, l); return ""; }
   function chunkId(prefix) { return "b:" + prefix; }
+  // Round 3 review: chunk names have at most 31 bits, the same rule as the server (migration 0032, b:[01]{0,31}).
+  var MAX_BITS = 31;
   function isRecordType(t) { return t === "accounting" || t === "tax" || t === "vat"; }
   function nearKey(name) {
     // The extension stays in the key: "Report.docx" and "Report.pdf" are different files, "Report final.docx" and "Report final2.docx" are versions.
@@ -245,13 +252,17 @@
       var exact = {}, pubIds = {}, near = {}, au = { files: 0, findable: 0, findableKnown: 0, finalVersionBad: 0, publicLinks: 0, owned: 0, records: { possible: 0, confirmed: 0 } };
       var real = /^dept:/.test(g) && g !== "dept:former" && g !== "dept:unassigned";
       order.forEach(function (p) { leaves[p] = true; });
-      lists[g].forEach(function (f) { f.__bits = bitsOf(f.id); });
+      lists[g].forEach(function (f) {
+        f.__bits = bitsOf(f.id);
+        f.__sz = JSON.stringify(slim ? slim(f) : f).length + 2 + (fin[f.id] || []).reduce(function (t, x) { return t + JSON.stringify(x).length + 64; }, 0);
+      });
       var again = true;
       while (again) {
         again = false; buckets = {};
-        lists[g].forEach(function (f) { var p = bucketOf(f.__bits, leaves); (buckets[p] = buckets[p] || []).push(f); });
+        var size = {};
+        lists[g].forEach(function (f) { var p = bucketOf(f.__bits, leaves); (buckets[p] = buckets[p] || []).push(f); size[p] = (size[p] || 0) + f.__sz; });
         Object.keys(buckets).forEach(function (p) {
-          if (buckets[p].length > CHUNK && p.length < 32) { delete leaves[p]; leaves[p + "0"] = true; leaves[p + "1"] = true; again = true; }
+          if ((buckets[p].length > CHUNK || (size[p] > CHUNK_BYTES && buckets[p].length > 1)) && p.length < MAX_BITS) { delete leaves[p]; leaves[p + "0"] = true; leaves[p + "1"] = true; again = true; }
         });
       }
       var chunks = [];
@@ -274,7 +285,7 @@
           var rec = slim ? slim(f) : Object.assign({}, f);
           // The record is built after the group is known: nothing about a kept copy in another group is copied in.
           if (cross) { rec.why = GENERIC; rec.keep = ""; }
-          delete rec.__bits;
+          delete rec.__bits; delete rec.__sz;
           fs.push(rec); totals.files++; totals.bytes += +f.bytes || 0;
           au.files++; if (real) au.owned++;
           var pids = rec.pids || f.pids || [], depth = String(rec.path != null ? rec.path : f.path || "").split(" / ").length;
@@ -286,7 +297,7 @@
         });
         chunks.push({ n: chunkId(p), files: fs, findings: fn });
       });
-      lists[g].forEach(function (f) { delete f.__bits; });
+      lists[g].forEach(function (f) { delete f.__bits; delete f.__sz; });
       // Final versions: exact duplicates plus near-duplicate versions (same folder, same name apart from "final", "v2", "(1)", "copy").
       var bad = {}; Object.keys(exact).forEach(function (id) { bad[id] = true; });
       Object.keys(near).forEach(function (k) {
@@ -301,7 +312,7 @@
     return scopes;
   }
 
-  var WORK = ["bytes", "why", "keep", "archived", "__bits"];
+  var WORK = ["bytes", "why", "keep", "archived", "__bits", "__sz"];
   function clean(f) { var o = {}; Object.keys(f).forEach(function (k) { if (WORK.indexOf(k) < 0) o[k] = f[k]; }); return o; }
   function leavesOf(scopes) { var l = {}; Object.keys(scopes || {}).forEach(function (g) { l[g] = scopes[g].leaves; }); return l; }
 
@@ -354,6 +365,6 @@
     return { findable: known ? cl(Math.round(100 * (a.findable || 0) / known)) : null, finalVersion: cl(Math.round(100 - 100 * (a.finalVersionBad || 0) / n)), access: cl(100 - 4 * (a.publicLinks || 0)), owner: cl(Math.round(100 * (a.owned || 0) / n)) };
   }
 
-  var api = { slashFolders: slashFolders, CHOICES: CHOICES, archiveFolder: archiveFolder, archiveFolders: archiveFolders, archivedTest: archivedTest, folderList: folderList, ARCH_NAME: ARCH_NAME, driversOf: driversOf, analyse: analyse, groupFor: groupFor, split: split, build: build, applyChanges: applyChanges, statusOf: statusOf, CHUNK: CHUNK, TEMP: TEMP };
+  var api = { slashFolders: slashFolders, CHOICES: CHOICES, archiveFolder: archiveFolder, archiveFolders: archiveFolders, archivedTest: archivedTest, folderList: folderList, ARCH_NAME: ARCH_NAME, driversOf: driversOf, analyse: analyse, groupFor: groupFor, split: split, build: build, applyChanges: applyChanges, statusOf: statusOf, CHUNK: CHUNK, CHUNK_BYTES: CHUNK_BYTES, MAX_BITS: MAX_BITS, TEMP: TEMP };
   if (typeof module !== "undefined" && module.exports) module.exports = api; else root.CBScan = api;
 })(typeof window !== "undefined" ? window : this);

@@ -111,3 +111,25 @@ test("review 2: the archive folder is read relative to the scanner's own root (s
   assert.strictEqual(M.archivedOpts(doc, "google", "Another root").archiveDir, undefined, "another root: cannot be mapped");
   assert.strictEqual(M.archivedOpts(doc, "dropbox", "/CleanByte test folder").archiveDir, "Old files");
 });
+
+// --- No limits (2026-12-10): archived ids past ARCHIVED_MAX go in extra sealed parts, listed by hash in the signed map ---
+test("no limits: archived ids beyond one item are split into parts the scanner opens; a part not listed in the map is ignored", async () => {
+  const N = M.ARCHIVED_MAX;
+  const ids = Array.from({ length: N * 2 + 5 }, (_, i) => "x" + i).concat(["r2"]);
+  const split = await M.splitArchived({ google: { ids, dest: "Finance stuff" } });
+  assert.strictEqual(split.archived.google.ids.length, N);
+  assert.strictEqual(split.archived.google.parts.length, 2);
+  assert.strictEqual(split.parts.length, 2);
+  const t = await setup({ map: { archived: split.archived } });
+  t.srv.parts = [];
+  // 0033 rows: a stray part whose hash the signed map does not list is never fetched
+  t.srv.parts.push({ hash: "f".repeat(64), blob: await M.makeArchivedPart({ src: "google", ids: ["r1"] }, F.config(t.w).companyId, t.w.seal.publicJwk) });
+  for (const p of split.parts) t.srv.parts.push({ hash: p.hash, blob: await M.makeArchivedPart(p, F.config(t.w).companyId, t.w.seal.publicJwk) });
+  // a forged part under a listed hash (its content does not match the hash) is fetched but ignored
+  t.srv.parts.push({ hash: split.parts[0].hash, blob: await M.makeArchivedPart({ src: "google", ids: ["r1"] }, F.config(t.w).companyId, t.w.seal.publicJwk) });
+  await t.go("full");
+  assert.deepStrictEqual(t.srv.partCalls, [1, 2, 3], "paged from the first listed part; the unlisted one is skipped");
+  const fin = await opened(t, "scan-google/dept:finance/b:");
+  assert.ok(!fin.findings.some((x) => x.id === "r2"), "r2 (in the last part) was archived by CleanByte: not suggested");
+  assert.ok(fin.findings.some((x) => x.id === "r1"), "r1 only in a forged part: still suggested");
+});

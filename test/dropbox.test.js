@@ -192,11 +192,14 @@ test("fix4: a repeated cursor stops list_folder/continue, changes and shared lin
   await assert.rejects(() => mk(c).listTree("/cb"), stall);
 });
 
-test("fix4: at most 10000 pages", async () => {
+test("no limits: no page limit (12,000 pages read to the end); a cursor seen before still stops it", async () => {
   let n = 0;
-  const f = fake(base({ "2/files/list_folder": { json: { entries: [], has_more: true, cursor: "p0" } }, "2/files/list_folder/continue": () => ({ json: { entries: [], has_more: true, cursor: "p" + (++n) } }) }));
-  await assert.rejects(() => mk(f).listTree("/cb"), (e) => e.exitCode === 3);
-  assert.ok(n <= 10001 && n >= 10000);
+  const f = fake(base({ "2/files/list_folder": { json: { entries: [], has_more: true, cursor: "p0" } }, "2/files/list_folder/continue": () => ({ json: { entries: [], has_more: ++n < 12000, cursor: "p" + n } }) }));
+  await mk(f).listTree("/cb");
+  assert.equal(n, 12000);
+  let m = 0;
+  const g = fake(base({ "2/files/list_folder": { json: { entries: [], has_more: true, cursor: "p0" } }, "2/files/list_folder/continue": () => ({ json: { entries: [], has_more: true, cursor: "p" + (++m % 3) } }) }));
+  await assert.rejects(() => mk(g).listTree("/cb"), (e) => e.exitCode === 3);
 });
 
 test("fix5: the root folder's own entry is skipped in listTree and changes", async () => {

@@ -362,8 +362,26 @@ async function runInner(deps, opts, ledger, saveLedger, lease) {
     try { doc = await M.openOwnerMap(keys.owner_map, config.sealKey, { companyId: config.companyId, adminFingerprint: config.adminFpr, minCounter: ledger.counter || 0, sealPublicJwk: config.sealPublicJwk }); }
     catch (e) { throw serverError(e.message); }
     if (doc.counter > (ledger.counter || 0)) { ledger.counter = doc.counter; await saveLedger(); }
+    // No limits: archived ids past one item come in sealed parts the signed map lists by hash.
+    // 0033: scanner_keys lists the parts' numbers and hashes; only parts whose hash the signed map lists are fetched,
+    // a page at a time. A part that cannot be fetched is left out (those files may be suggested again; the dashboard
+    // still hides them).
+    const envs = [], listed = new Set();
+    Object.values((doc && doc.archived) || {}).forEach((e) => ((e && e.parts) || []).forEach((h) => listed.add(h)));
+    const want = (Array.isArray(keys.owner_map_parts) ? keys.owner_map_parts : []).filter((p) => p && Number.isInteger(p.idx) && listed.has(p.hash)).map((p) => p.idx).sort((a, b) => a - b);
+    try {
+      for (let i = 0; i < want.length;) {
+        const page = await supabase.mapParts(want[i]);
+        const got = page && Array.isArray(page.parts) ? page.parts.filter((p) => p && Number.isInteger(p.idx) && p.idx >= want[i]) : [];
+        if (!got.length) break;
+        for (const p of got) if (listed.has(p.hash)) envs.push(p.blob);
+        const last = Math.max(...got.map((p) => p.idx));
+        while (i < want.length && want[i] <= last) i++;
+      }
+    } catch (e) { log("Archived-file list part not read (" + (e && e.message ? e.message : "unknown problem") + "); those files may be suggested again."); }
+    const archivedExtra = await M.openArchivedParts(doc, envs, config.sealKey, { companyId: config.companyId, sealPublicJwk: config.sealPublicJwk });
     const { approved, notes } = await approveKeys(keys, doc, config.companyId);
-    const sh = { doc, approved, notes, signer: { id: keys.scanner_id, privateKey: config.signKey }, serverVer: Object.assign({}, keys.versions || {}) };
+    const sh = { doc, archivedExtra, approved, notes, signer: { id: keys.scanner_id, privateKey: config.signKey }, serverVer: Object.assign({}, keys.versions || {}) };
     for (const p of passes) {
       try { results[p.src.name] = await sourcePass(deps, sh, p, { mode, t0, lease, limits, log, now }); }
       catch (e) {
@@ -516,7 +534,7 @@ async function sourcePass(deps, sh, p, o) {
   // periods. Each file uses the map of its own department, exactly as the dashboard does.
   const records = Object.assign(M.recordsOpts(doc), { groupOf: (f) => S.groupFor(f, map) });
   // Task 7 review fix 3: files CleanByte archived (stored ids) and the company's archive folder, from a v2 map.
-  const arch = M.archivedOpts(doc, src, rootName || "");   // review fixes 2: the archive folder below the scanner's own root
+  const arch = M.archivedOpts(doc, src, rootName || "", sh.archivedExtra);   // review fixes 2: the archive folder below the scanner's own root
   const st = S.build(fileList, map, { root: { name: rootName || (src === "google" ? "Google Drive" : "Dropbox") }, nFolders: read.nFolders, ms, sameName: read.sameName, now: t0, records, archivedKeys: arch.archivedKeys, archiveDir: arch.archiveDir }, sameRoot ? prev.leaves : undefined);
 
   // 4. What to send: items whose content changed (times excluded), items of groups whose key changed, removals.

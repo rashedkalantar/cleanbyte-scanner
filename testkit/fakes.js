@@ -53,7 +53,7 @@ function server(w) {
       s.keyCalls++;
       const pub = (g) => s.badKey[g] || newest(w, g).jwk;
       return reply(200, { company_id: CO, scanner_id: SCANNER, company: { version: newest(w, "company").version, public_jwk: pub("company") },
-        depts: GROUPS.filter((g) => g !== "company").map((g) => ({ scope: g, version: newest(w, g).version, public_jwk: pub(g) })), owner_map: s.map, owner_map_at: null,
+        depts: GROUPS.filter((g) => g !== "company").map((g) => ({ scope: g, version: newest(w, g).version, public_jwk: pub(g) })), owner_map: s.map, owner_map_parts: (s.parts || []).map((p, i) => ({ idx: i, hash: p.hash })), owner_map_at: null,
         versions: Object.fromEntries(Object.values(s.rows).map((r) => [r.name, r.version])) });
     }
     if (fn === "scanner_put") {
@@ -68,6 +68,12 @@ function server(w) {
       }
       for (const it of items) s.rows[it.scope + "|" + it.name] = it;
       return reply(200, { ok: true, saved: items.length });
+    }
+    if (fn === "scanner_map_parts") {
+      // 0033: one part a page here, so the scanner's paging is exercised.
+      s.partCalls = (s.partCalls || []).concat([body.p_from]);
+      const list = (s.parts || []).map((p, i) => ({ idx: i, hash: p.hash, blob: p.blob })).filter((p) => p.idx >= body.p_from);
+      return reply(200, { parts: list.slice(0, 1), next: list.length > 1 ? list[1].idx : null });
     }
     if (fn === "scanner_usage") {
       s.usage.push({ token: body.p_token, bytes: body.p_bytes, sources: body.p_sources });

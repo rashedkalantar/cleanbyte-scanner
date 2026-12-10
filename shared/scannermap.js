@@ -25,6 +25,11 @@
    Task 7 review fix 3 (2026-12-09), optional in v2:
      archived: {google|dropbox: {ids: [stored file ids CleanByte archived or zipped, newest first, at most
                ARCHIVED_MAX], dest?: the company's chosen archive folder}}, so scanner results never suggest them again.
+   No limits (2026-12-10): more archived ids than ARCHIVED_MAX go in extra parts (splitArchived): the map keeps the first
+   ARCHIVED_MAX ids and lists every further part by the SHA-256 of {src, ids} (archived.<src>.parts). Each part is sealed
+   to the scanner alone (makeArchivedPart, aad "CleanByte scanner map v1|archived|<companyId>") and stored next to the
+   map (scanner_set_map_part). The scanner uses a part only when its hash is listed in the signed map
+   (openArchivedParts), so the server can neither read, change nor add archived ids.
    The signed bytes and the TAG do not change; doc.v says which format it is. A v1 map still opens: the scanner then
    uses the guesses and the default periods (recordsOpts). */
 (function (root) {
@@ -65,9 +70,8 @@
       throw new Error("The scanner map's keeping periods must be whole years from 1 to 100.");
   }
 
-  // Ruling (task 7 review fix 3): at most 20,000 archived ids per storage in the map (about 1 MB at most); the newest
-  // are kept. Older archived files past the cap may be suggested again by the scanner (the dashboard still hides them).
-  var ARCHIVED_MAX = 20000, ARCH_SRC = ["google", "dropbox"];
+  // At most ARCHIVED_MAX archived ids per item (the map or one part, about 1 MB); any more go in further parts.
+  var ARCHIVED_MAX = 20000, ARCH_SRC = ["google", "dropbox"], HASH = /^[0-9a-f]{64}$/;
   function goodDir(d) { return typeof d === "string" && d.length > 0 && d.length <= 1024 && d.charAt(0) !== "/" && !d.split("/").some(function (x) { return !x || x === "." || x === ".."; }); }
   function checkArchived(a) {
     var bad = "The scanner map's archived list is not in a known format.";
@@ -78,7 +82,57 @@
       if (e.ids.some(function (id) { return typeof id !== "string" || !id || id.length > 1024; })) throw new Error(bad);
       if (e.dest !== undefined && !goodDir(e.dest)) throw new Error(bad);
       if (e.base !== undefined && !goodBase(e.base)) throw new Error(bad);
+      if (e.parts !== undefined && (!Array.isArray(e.parts) || e.parts.some(function (h) { return typeof h !== "string" || !HASH.test(h); }))) throw new Error(bad);
     });
+  }
+  function hex(b) { var s = ""; for (var i = 0; i < b.length; i++) s += (b[i] < 16 ? "0" : "") + b[i].toString(16); return s; }
+  async function partHash(src, ids) { return hex(new Uint8Array(await (root.crypto || globalThis.crypto).subtle.digest("SHA-256", TE.encode(canon({ src: src, ids: ids }))))); }
+  // {src: {ids, dest?, base?}} -> {archived (for the map: ARCHIVED_MAX ids inline, the rest listed by hash), parts: [{src, ids, hash}]}.
+  async function splitArchived(archived) {
+    var out = {}, parts = [];
+    var srcs = Object.keys(archived || {}).filter(function (k) { return ARCH_SRC.indexOf(k) >= 0; });
+    for (var i = 0; i < srcs.length; i++) {
+      var src = srcs[i], e = archived[src], ids = (e && Array.isArray(e.ids)) ? e.ids : [];
+      // Round 3 review: past one item, ids are chunked oldest first (the dashboard lists them newest first), so the
+      // older parts and their hashes stay the same as files are archived; only the newest part changes.
+      if (ids.length > ARCHIVED_MAX) ids = ids.slice().reverse();
+      var o = Object.assign({}, e, { ids: ids.slice(0, ARCHIVED_MAX) }); delete o.parts;
+      if (ids.length > ARCHIVED_MAX) {
+        o.parts = [];
+        for (var at = ARCHIVED_MAX; at < ids.length; at += ARCHIVED_MAX) {
+          var chunk = ids.slice(at, at + ARCHIVED_MAX), h = await partHash(src, chunk);
+          o.parts.push(h); parts.push({ src: src, ids: chunk, hash: h });
+        }
+      }
+      out[src] = o;
+    }
+    return { archived: out, parts: parts };
+  }
+  function partAad(companyId) { return TE.encode(TAG + "|archived|" + companyId); }
+  async function makeArchivedPart(part, companyId, scannerSealJwk) {
+    var box = await C.seal(scannerSealJwk, TE.encode(JSON.stringify({ src: part.src, ids: part.ids })), partAad(companyId), { version: MAP_SEAL_VERSION });
+    return { v: 1, epk: C.b64(box.epk), iv: C.b64(box.iv), ct: C.b64(box.ct) };
+  }
+  // The archived ids of the parts whose hash the signed map lists: {src: [ids]}. Parts that do not open or are not
+  // listed are left out (the scanner may then suggest those files again; the dashboard still hides them).
+  async function openArchivedParts(doc, envelopes, sealPrivateKey, opts) {
+    opts = opts || {};
+    var out = {}, listed = {};
+    if (!doc || doc.v !== 2 || !plain(doc.archived)) return out;
+    Object.keys(doc.archived).forEach(function (src) { (doc.archived[src].parts || []).forEach(function (h) { listed[src + "|" + h] = true; }); });
+    if (!Object.keys(listed).length) return out;
+    for (var i = 0; i < (envelopes || []).length; i++) {
+      var env = envelopes[i], part;
+      try {
+        if (!env || env.v !== 1) continue;
+        var bytes = await C.openSealed(sealPrivateKey, { epk: C.unb64(env.epk), iv: C.unb64(env.iv), ct: C.unb64(env.ct) }, partAad(opts.companyId), opts.sealPublicJwk ? { publicJwk: opts.sealPublicJwk } : undefined);
+        part = JSON.parse(TD.decode(bytes));
+      } catch (e) { continue; }
+      if (!part || ARCH_SRC.indexOf(part.src) < 0 || !Array.isArray(part.ids) || part.ids.some(function (id) { return typeof id !== "string"; })) continue;
+      if (!listed[part.src + "|" + (await partHash(part.src, part.ids))]) continue;
+      Array.prototype.push.apply(out[part.src] = out[part.src] || [], part.ids);
+    }
+    return out;
   }
   function goodBase(b) { return typeof b === "string" && b.length > 0 && b.length <= 255 && b.indexOf("/") < 0 && b !== "." && b !== ".."; }
   // What the scanner's scan model uses for one storage: {archivedKeys: {id: true}, archiveDir}.
@@ -86,9 +140,10 @@
   // folder"); the scanner's paths are below its root (scannerRoot: CB_ROOT_FOLDER name, or the CB_DROPBOX_ROOT path).
   // Same root folder: the same path. Whole storage (no root): the folder sits below the dashboard's root folder. Any
   // other root: it cannot be placed, so only the archived ids count.
-  function archivedOpts(doc, src, scannerRoot) {
+  function archivedOpts(doc, src, scannerRoot, extra) {
     var e = doc && doc.v === 2 && plain(doc.archived) && plain(doc.archived[src]) ? doc.archived[src] : null, keys = {};
     if (e && Array.isArray(e.ids)) e.ids.forEach(function (id) { keys[id] = true; });
+    if (e && extra && Array.isArray(extra[src])) extra[src].forEach(function (id) { keys[id] = true; });   // verified parts
     var dir = e && goodDir(e.dest) ? e.dest : undefined;
     if (dir && e.base !== undefined && scannerRoot !== undefined) {
       var leaf = String(scannerRoot || "").split("/").filter(Boolean).pop() || "";
@@ -177,6 +232,6 @@
       periods: v2 ? { accounting: doc.periods.accounting, tax: doc.periods.tax, vat: doc.periods.vat } : Object.assign({}, RC().DEFAULT_PERIODS) };
   }
 
-  var api = { archivedOpts: archivedOpts, ARCHIVED_MAX: ARCHIVED_MAX, makeOwnerMap: makeOwnerMap, openOwnerMap: openOwnerMap, check: check, scanMap: scanMap, recordsOpts: recordsOpts, canon: canon, normFpr: normFpr, TAG: TAG };
+  var api = { archivedOpts: archivedOpts, ARCHIVED_MAX: ARCHIVED_MAX, splitArchived: splitArchived, makeArchivedPart: makeArchivedPart, openArchivedParts: openArchivedParts, makeOwnerMap: makeOwnerMap, openOwnerMap: openOwnerMap, check: check, scanMap: scanMap, recordsOpts: recordsOpts, canon: canon, normFpr: normFpr, TAG: TAG };
   if (node) module.exports = api; else root.CBScannerMap = api;
 })(typeof globalThis !== "undefined" ? globalThis : this);

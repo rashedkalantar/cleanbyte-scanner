@@ -1,5 +1,6 @@
 // Talks to the CleanByte server (Supabase) through exactly three functions, with the scanner's token:
-//   scanner_keys(token)        -> company id, scanner id, newest public keys, the sealed scanner map
+//   scanner_keys(token)        -> company id, scanner id, newest public keys, the sealed scanner map, part hashes
+//   scanner_map_parts(token, from) -> the sealed archived-id parts, a page at a time (0033)
 //   scanner_put(token, items)  -> {ok: true, saved} | {ok: false, code, error, hint} (HTTP 200 either way)
 //   scanner_usage(token, bytes, sources) -> {ok: true} | {ok: false, error}: the data size for billing (numbers only)
 // Only locked items are ever sent (see scan.js). Calls are retried on "too many calls" (PT429) and on network or
@@ -95,6 +96,8 @@ function createSupabase(opts) {
     history: () => calls.filter((t) => t > now() - WINDOW),
     keys: () => rpc("scanner_keys", { p_token: opts.token }),
     put: (items) => rpc("scanner_put", { p_token: opts.token, p_items: items }),
+    // 0033: archived-id parts, a page at a time from part number `from` -> {parts: [{idx, hash, blob}], next}.
+    mapParts: (from) => rpc("scanner_map_parts", { p_token: opts.token, p_from: from }),
     usage: usageOnce
   };
 }

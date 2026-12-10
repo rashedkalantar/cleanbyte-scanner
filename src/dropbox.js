@@ -24,7 +24,6 @@ const FOLDER = "application/vnd.google-apps.folder";
 const KEY = "qnbnigdw7zmdijx"; // CleanByte's Dropbox app key: public, no secret exists
 const PAGE = 2000;
 const WHOLE = "dropbox-root"; // id of the whole Dropbox (scan.js stops its parent walk on a falsy id)
-const MAX_PAGES = 10000;
 
 // "", "/" and blanks mean the whole Dropbox; otherwise one trailing "/" is removed.
 function normRoot(r) { let t = String(r == null ? "" : r).trim(); if (t === "/") t = ""; else if (t.endsWith("/")) t = t.slice(0, -1); return t; }
@@ -94,18 +93,21 @@ function createDropbox(opts) {
     return account;
   }
 
-  // Next page guard: the same cursor again, or too many pages, means Dropbox is not moving on.
-  function stalled(sent, got, pages) { if ((got && got === sent) || pages > MAX_PAGES) throw dropboxError("Dropbox kept sending the same page."); }
+  // Next page guard: a cursor seen before means Dropbox is not moving on. No page limit (no limits, 2026-12-10).
+  function stalled(sent, got, seen) {
+    if (got && (got === sent || seen.has(got))) throw dropboxError("Dropbox kept sending the same page.");
+    if (got) seen.add(got);
+  }
 
   // Despite the name, the set holds lower-case paths (path_lower), as the dashboard keys public links.
   async function sharedLinkIds() {
     const out = new Set();
     try {
-      let cursor, pages = 0;
+      let cursor; const seen = new Set();
       do {
         const sent = cursor;
         const r = await rpc("sharing/list_shared_links", cursor ? { cursor } : {});
-        if (r.has_more) stalled(sent, r.cursor, ++pages);
+        if (r.has_more) stalled(sent, r.cursor, seen);
         for (const l of r.links || []) {
           const vis = l.link_permissions && l.link_permissions.resolved_visibility;
           if (l.path_lower && vis && vis[".tag"] === "public") out.add(l.path_lower);
@@ -140,7 +142,8 @@ function createDropbox(opts) {
     async listTree(rootId) {
       const path = rootId === WHOLE ? "" : rootId == null ? root : rootId, own = path.toLowerCase();
       const a = await who(), pub = await sharedLinkIds(), folders = [], files = [];
-      let r = await rpc("files/list_folder", { path, recursive: true, limit: PAGE }), pages = 0;
+      let r = await rpc("files/list_folder", { path, recursive: true, limit: PAGE });
+      const seen = new Set();
       for (;;) {
         for (const e of r.entries || []) {
           if (e[".tag"] === "folder") { if (own && String(e.path_lower || "").toLowerCase() === own) continue; folders.push(shape(e, pub, a)); }
@@ -149,7 +152,7 @@ function createDropbox(opts) {
         if (!r.has_more) break;
         const sent = r.cursor;
         r = await rpc("files/list_folder/continue", { cursor: sent });
-        if (r.has_more) stalled(sent, r.cursor, ++pages);
+        if (r.has_more) stalled(sent, r.cursor, seen);
       }
       return { folders, files };
     },
@@ -159,7 +162,7 @@ function createDropbox(opts) {
     },
     async changes(_who, cursor) {
       const raw = [];
-      let cur = cursor, pages = 0;
+      let cur = cursor; const seen = new Set();
       for (;;) {
         let r;
         try { r = await rpc("files/list_folder/continue", { cursor: cur }); }
@@ -167,7 +170,7 @@ function createDropbox(opts) {
         raw.push(...(r.entries || []).filter((e) => !(rootLower && e[".tag"] === "folder" && String(e.path_lower || "").toLowerCase() === rootLower)));
         const sent = cur; cur = r.cursor;
         if (!r.has_more) break;
-        stalled(sent, cur, ++pages);
+        stalled(sent, cur, seen);
       }
       const live = raw.filter((e) => e[".tag"] === "file" || e[".tag"] === "folder");
       const a = live.length ? await who() : null, pub = live.some((e) => e[".tag"] === "file") ? await sharedLinkIds() : new Set();
